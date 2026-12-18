@@ -16,6 +16,9 @@ Una sola pantalla:
   (F1 · F2 · F3, nunca viene preseleccionado), vuelto si es efectivo, N° de
   operación opcional si es tarjeta o transferencia, **Boleta / Factura** y el
   botón **Cobrar** (Enter o F12).
+- **Pago mixto** (F4): divide el cobro entre varios medios, por ejemplo
+  $2.000 en efectivo y el resto con tarjeta. Cada fila tiene su monto y un
+  botón **Resto** que completa lo que falta. Solo el efectivo puede dar vuelto.
 
 Sesión: la primera vez se entra con usuario y contraseña de Odoo; con
 "Recordar en este equipo" quedan en el Administrador de credenciales de Windows
@@ -47,7 +50,8 @@ uv run python caja_app.py
 
 | Tecla | Acción |
 |---|---|
-| F1 · F2 · F3 | Efectivo · Transferencia · Tarjeta |
+| F1 · F2 · F3 | Efectivo · Transferencia · Tarjeta (en pago mixto, van al monto de ese medio) |
+| F4 | Pago mixto / un solo medio |
 | Enter / F12 | Cobrar |
 | F5 | Actualizar la cola |
 

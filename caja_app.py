@@ -68,6 +68,7 @@ from caja_core import (
     PaymentMethod,
     display_lines,
     parse_origin_mapping,
+    summarize_payments,
 )
 from odoo_rpc import OdooRPC
 import actualizador
@@ -179,6 +180,15 @@ QProgressBar::chunk {{ background: {PRIMARY}; border-radius: 6px; }}
 QPushButton#version {{ background: transparent; border: none; color: {MUTED}; font-size: 12px;
     padding: 2px 6px; border-radius: 6px; text-align: left; }}
 QPushButton#version:hover {{ background: #e5e7eb; color: {INK}; }}
+QFrame#payrow {{ background: {CARD}; border: 2px solid {LINE}; border-radius: 14px; }}
+QFrame#payrow[active="true"] {{ border: 2px solid {PRIMARY}; background: {PRIMARY_SOFT}; }}
+QFrame#payrow[missing="true"] {{ background: #f9fafb; }}
+QPushButton#rest {{ background: {CARD}; border: 1px solid #c7d2fe; color: {PRIMARY}; border-radius: 9px;
+    font-size: 12px; font-weight: 600; padding: 6px 10px; }}
+QPushButton#rest:hover {{ background: {PRIMARY_SOFT}; }}
+QPushButton#toggle {{ background: transparent; border: none; color: {PRIMARY}; font-size: 13px;
+    font-weight: 600; padding: 2px 4px; }}
+QPushButton#toggle:hover {{ text-decoration: underline; }}
 QPushButton#ghost {{ background: transparent; border: none; color: {MUTED}; font-size: 13px;
     font-weight: 600; padding: 6px 10px; border-radius: 8px; }}
 QPushButton#ghost:hover {{ background: #e5e7eb; color: {INK}; }}
@@ -424,7 +434,7 @@ def _detail_row(label: str, value: str, value_style: str = "") -> QHBoxLayout:
 
 
 class ConfirmChargeDialog(StyledDialog):
-    def __init__(self, parent, order: dict, payment: PaymentLine, to_invoice: bool, change: float):
+    def __init__(self, parent, order: dict, payments: list[PaymentLine], to_invoice: bool, change: float):
         super().__init__(parent)
         self.setFixedWidth(460)
         self.body.addWidget(section("Confirmar cobro"))
@@ -437,11 +447,18 @@ class ConfirmChargeDialog(StyledDialog):
         sep.setStyleSheet(f"background:{LINE};")
         self.body.addWidget(sep)
         self.body.addLayout(_detail_row("Pedido", order["name"]))
-        self.body.addLayout(_detail_row("Medio de pago", payment.method_name))
-        if payment.is_cash:
-            self.body.addLayout(_detail_row("Recibido", money(payment.amount)))
-        elif payment.reference:
-            self.body.addLayout(_detail_row("N° de operación", payment.reference))
+        if len(payments) == 1:
+            payment = payments[0]
+            self.body.addLayout(_detail_row("Medio de pago", payment.method_name))
+            if payment.is_cash:
+                self.body.addLayout(_detail_row("Recibido", money(payment.amount)))
+            elif payment.reference:
+                self.body.addLayout(_detail_row("N° de operación", payment.reference))
+        else:
+            self.body.addLayout(_detail_row("Medio de pago", "Pago mixto"))
+            for p in payments:
+                label = f"   {p.method_name}" + (f"  ·  {p.reference}" if p.reference else "")
+                self.body.addLayout(_detail_row(label, money(p.amount)))
         self.body.addLayout(_detail_row("Documento", "Factura" if to_invoice else "Boleta"))
         if change:
             box = QFrame()
@@ -893,9 +910,103 @@ class ProductsList(QWidget):
             self._show_message(f"No se pudieron cargar los productos:\n{msg}")
 
 
+class SplitRow(QFrame):
+    """Una fila del pago mixto: medio, N° de operación (si no es efectivo), monto y botón Resto."""
+
+    changed = pyqtSignal()
+    rest_requested = pyqtSignal(object)
+    submit = pyqtSignal()
+
+    def __init__(self, key: str, icon: str, label: str):
+        super().__init__()
+        self.key = key
+        self.method: PaymentMethod | None = None
+        self.setObjectName("payrow")
+        self.setProperty("active", False)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(6)
+        h = QHBoxLayout()
+        h.setSpacing(10)
+        outer.addLayout(h)
+        ic = QLabel(icon)
+        ic.setStyleSheet("font-size:20px; background:transparent;")
+        h.addWidget(ic)
+        self.name = QLabel(label)
+        self.name.setMinimumWidth(90)
+        h.addWidget(self.name, 1)
+        self.amount = QLineEdit()
+        self.amount.setPlaceholderText("$0")
+        self.amount.setMinimumWidth(110)
+        self.amount.setMaximumWidth(150)
+        self.amount.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.amount.setStyleSheet("font-size:17px; padding:6px 10px;")
+        self.amount.textEdited.connect(self._on_edit)
+        self.amount.returnPressed.connect(self.submit.emit)
+        h.addWidget(self.amount)
+        self.rest = QPushButton("Resto")
+        self.rest.setObjectName("rest")
+        self.rest.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rest.setToolTip("Completar con lo que falta")
+        self.rest.clicked.connect(lambda: self.rest_requested.emit(self))
+        h.addWidget(self.rest)
+        # N° de operación en una segunda línea (no aplica al efectivo).
+        self.reference = QLineEdit()
+        self.reference.setObjectName("small")
+        self.reference.setPlaceholderText("N° de operación (opcional)")
+        self.reference.returnPressed.connect(self.submit.emit)
+        if key == "efectivo":
+            self.reference.setVisible(False)
+        else:
+            outer.addWidget(self.reference)
+        self._restyle()
+
+    def set_method(self, method: PaymentMethod | None):
+        self.method = method
+        missing = method is None
+        for w in (self.amount, self.rest, self.reference):
+            w.setEnabled(not missing)
+        self.setProperty("missing", missing)
+        self.setToolTip("No configurado en la sesión POS" if missing else f"Medio en Odoo: {method.name}")
+        self._restyle()
+
+    def value(self) -> float:
+        return parse_money(self.amount.text())
+
+    def set_value(self, value: float):
+        self.amount.setText(money(value) if value > 0 else "")
+        self._restyle()
+        self.changed.emit()
+
+    def clear(self):
+        self.amount.clear()
+        self.reference.clear()
+        self._restyle()
+
+    def _on_edit(self, text: str):
+        value = parse_money(text)
+        self.amount.setText(money(value) if value else "")
+        self._restyle()
+        self.changed.emit()
+
+    def _restyle(self):
+        active = self.value() > 0
+        self.setProperty("active", active)
+        color = PRIMARY if active else (MUTED if self.method is None else INK)
+        self.name.setStyleSheet(f"font-size:15px; font-weight:600; background:transparent; color:{color};")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def payment(self) -> PaymentLine | None:
+        if not self.method or self.value() <= 0:
+            return None
+        return PaymentLine(self.method.id, self.method.name, self.method.is_cash, self.value(),
+                           "" if self.method.is_cash else self.reference.text().strip())
+
+
 class SalePanel(QFrame):
     """La venta seleccionada: encabezado, productos (izquierda) y cobro (derecha)."""
-    charge_requested = pyqtSignal(object, bool)   # PaymentLine, factura?
+    charge_requested = pyqtSignal(list, bool)   # list[PaymentLine], factura?
     cancel_requested = pyqtSignal()
 
     def __init__(self, cashier: str):
@@ -972,7 +1083,28 @@ class SalePanel(QFrame):
         v.addWidget(self.total)
         v.addSpacing(8)
 
-        v.addWidget(section("Medio de pago"))
+        head = QHBoxLayout()
+        head.addWidget(section("Medio de pago"))
+        head.addStretch()
+        self.split_toggle = QPushButton("＋  Pago mixto (dividir)")
+        self.split_toggle.setObjectName("toggle")
+        self.split_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.split_toggle.setToolTip("Pagar con más de un medio, por ejemplo efectivo + tarjeta  (F4)")
+        self.split_toggle.clicked.connect(lambda: self.set_split(not self.split))
+        head.addWidget(self.split_toggle)
+        v.addLayout(head)
+
+        # Página 0: un medio (botones grandes) · Página 1: pago mixto (filas con monto)
+        self.mode_stack = QStackedWidget()
+        single = QWidget()
+        sv = QVBoxLayout(single)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(10)
+        self.mode_stack.addWidget(single)
+        v.addWidget(self.mode_stack)
+        outer_v = v
+        v = sv
+
         row = QHBoxLayout()
         row.setSpacing(14)
         self.method_group = QButtonGroup(self)
@@ -1032,6 +1164,26 @@ class SalePanel(QFrame):
         self.detail.addWidget(pick)
         v.addWidget(self.detail)
 
+        split = QWidget()
+        spv = QVBoxLayout(split)
+        spv.setContentsMargins(0, 0, 0, 0)
+        spv.setSpacing(8)
+        self.split = False
+        self.split_rows: dict[str, SplitRow] = {}
+        for key, icon, label in (("efectivo", "💵", "Efectivo"), ("tarjeta", "💳", "Tarjeta"),
+                                 ("transferencia", "🏦", "Transferencia")):
+            r = SplitRow(key, icon, label)
+            r.changed.connect(self._update)
+            r.rest_requested.connect(self._fill_rest)
+            r.submit.connect(self._emit_charge)
+            self.split_rows[key] = r
+            spv.addWidget(r)
+        self.split_summary = QLabel("")
+        self.split_summary.setStyleSheet("border-radius:12px; padding:10px 14px; font-weight:600;")
+        spv.addWidget(self.split_summary)
+        self.mode_stack.addWidget(split)
+        v = outer_v
+
         v.addWidget(section("Documento"))
         seg = QFrame()
         seg.setObjectName("segwrap")
@@ -1069,7 +1221,8 @@ class SalePanel(QFrame):
         self.stack.addWidget(body)
 
         for key, shortcut in (("efectivo", "F1"), ("transferencia", "F2"), ("tarjeta", "F3")):
-            QShortcut(QKeySequence(shortcut), self, activated=lambda k=key: self.select_method(k))
+            QShortcut(QKeySequence(shortcut), self, activated=lambda k=key: self._shortcut_method(k))
+        QShortcut(QKeySequence("F4"), self, activated=lambda: self.order and self.set_split(not self.split))
 
     # ── Configuración ────────────────────────────────────────────────────
 
@@ -1085,6 +1238,8 @@ class SalePanel(QFrame):
             btn.set_missing(method is None)
             btn.setToolTip(f"Medio en Odoo: {method.name}" if method else
                            "No hay un medio de pago así en la sesión POS (clic para ver por qué)")
+        for key, r in self.split_rows.items():
+            r.set_method(self.methods.get(key))
 
     def _explain_missing(self, key: str):
         label = self.buttons[key].text.text()
@@ -1128,7 +1283,37 @@ class SalePanel(QFrame):
             b.setChecked(False)
         self.method_group.setExclusive(True)
         self.detail.setCurrentIndex(2)
+        for r in self.split_rows.values():
+            r.clear()
+        self.set_split(False)
+
+    def set_split(self, on: bool):
+        """Cambia entre un medio de pago y pago mixto."""
+        self.split = on
+        self.mode_stack.setCurrentIndex(1 if on else 0)
+        self.split_toggle.setText("✕  Un solo medio" if on else "＋  Pago mixto (dividir)")
+        if on:
+            first = next((r for r in self.split_rows.values() if r.method), None)
+            if first:
+                first.amount.setFocus()
+        self.error.clear()
         self._update()
+
+    def _shortcut_method(self, key: str):
+        if self.split:   # en pago mixto F1-F3 llevan al monto de ese medio
+            r = self.split_rows.get(key)
+            if r and r.method:
+                r.amount.setFocus()
+                r.amount.selectAll()
+            return
+        self.select_method(key)
+
+    def _fill_rest(self, row: "SplitRow"):
+        if not self.order:
+            return
+        others = sum(r.value() for r in self.split_rows.values() if r is not row and r.method)
+        row.set_value(max(self.order["amount_total"] - others, 0))
+        row.amount.setFocus()
 
     def select_method(self, key: str):
         if not self.order:
@@ -1161,6 +1346,33 @@ class SalePanel(QFrame):
         if not self.order:
             return
         total = self.order["amount_total"]
+        if self.split:
+            payments = self.build_payments()
+            summary = summarize_payments(total, payments)
+            if summary.errors and payments:
+                text, fg, bg = summary.errors[0], RED, "#fef2f2"
+            elif not payments or summary.remaining > 0:
+                text = f"Pagado {money(summary.paid)} de {money(total)}   ·   Falta {money(summary.remaining)}"
+                fg, bg = "#b45309", "#fffbeb"
+            elif summary.change > 0:
+                text = f"Pagado {money(summary.paid)}   ·   Vuelto {money(summary.change)}"
+                fg, bg = "#047857", "#ecfdf5"
+            else:
+                text, fg, bg = f"Pagado {money(summary.paid)} de {money(total)}   ·   ✓ Completo", "#047857", "#ecfdf5"
+            self.split_summary.setText(text)
+            self.split_summary.setStyleSheet(
+                f"border-radius:12px; padding:10px 14px; font-weight:600; color:{fg}; background:{bg};")
+            ok = bool(payments) and summary.ok
+            if ok:
+                self.pay.setText(f"Cobrar {money(total)}")
+            elif not payments:
+                self.pay.setText("Ingresa los montos")
+            elif summary.remaining > 0:
+                self.pay.setText(f"Faltan {money(summary.remaining)}")
+            else:
+                self.pay.setText("Revisa los montos")
+            self.pay.setEnabled(ok)
+            return
         key = self.current_key()
         if key == "efectivo":
             received = parse_money(self.received.text()) or total
@@ -1188,10 +1400,17 @@ class SalePanel(QFrame):
             return PaymentLine(method.id, method.name, True, amount)
         return PaymentLine(method.id, method.name, False, total, self.reference.text().strip())
 
+    def build_payments(self) -> list[PaymentLine]:
+        """Pagos a registrar: uno en modo normal, varios en pago mixto."""
+        if self.split:
+            return [p for p in (r.payment() for r in self.split_rows.values()) if p]
+        p = self.build_payment()
+        return [p] if p else []
+
     def _emit_charge(self):
-        payment = self.build_payment()
-        if payment and self.pay.isEnabled():
-            self.charge_requested.emit(payment, self.rb_factura.isChecked())
+        payments = self.build_payments()
+        if payments and self.pay.isEnabled():
+            self.charge_requested.emit(payments, self.rb_factura.isChecked())
 
     def set_busy(self, busy: bool, text: str = "Cobrando…"):
         self.pay.setEnabled(not busy)
@@ -1492,12 +1711,16 @@ class CajaWindow(QWidget):
 
     # ── Cobro ────────────────────────────────────────────────────────────
 
-    def _charge(self, payment: PaymentLine, to_invoice: bool):
+    def _charge(self, payments: list[PaymentLine], to_invoice: bool):
         order = self.panel.order
-        if not order or self.busy or not self.session:
+        if not order or self.busy or not self.session or not payments:
             return
-        change = max(payment.amount - order["amount_total"], 0) if payment.is_cash else 0
-        if ConfirmChargeDialog(self, order, payment, to_invoice, change).exec() != QDialog.DialogCode.Accepted:
+        summary = summarize_payments(order["amount_total"], payments)
+        if not summary.ok:
+            self.panel.error.setText("; ".join(summary.errors) or "El pago no cubre el total.")
+            return
+        change = summary.change
+        if ConfirmChargeDialog(self, order, payments, to_invoice, change).exec() != QDialog.DialogCode.Accepted:
             return
 
         self.busy = True
@@ -1525,7 +1748,7 @@ class CajaWindow(QWidget):
             self.refresh_queue()
 
         self._run(self.service.charge, done,
-                  order["id"], self.session, [payment], to_invoice, self.cashier,
+                  order["id"], self.session, payments, to_invoice, self.cashier,
                   on_fail=failed)
 
 
