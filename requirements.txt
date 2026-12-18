@@ -1,0 +1,4 @@
+PyQt6>=6.6
+requests>=2.31
+python-dotenv>=1.0
+keyring>=25.0

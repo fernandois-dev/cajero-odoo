@@ -1,0 +1,112 @@
+# Cajero Odoo
+
+App de escritorio (Python + PyQt6) para la caja única que cobra las cotizaciones
+creadas en los puntos de venta de ferretería y frenos (app `pos_odoo`).
+
+Reemplaza al procesador automático de `ws_pos_odoo`, que pagaba todo con un
+medio fijo y se perdía la auditoría.
+
+## Qué hace
+
+Una sola pantalla:
+
+- **Izquierda**: cotizaciones por cobrar en tarjetas (se actualizan solas), con
+  chip de origen Ferretería / Frenos y filtro por punto de venta.
+- **Derecha**: total grande, medio de pago **Efectivo / Transferencia / Tarjeta**
+  (F1 · F2 · F3, nunca viene preseleccionado), vuelto si es efectivo, N° de
+  operación opcional si es tarjeta o transferencia, **Boleta / Factura** y el
+  botón **Cobrar** (Enter o F12).
+
+Sesión: la primera vez se entra con usuario y contraseña de Odoo; con
+"Recordar en este equipo" quedan en el Administrador de credenciales de Windows
+(no en archivos) y la app entra sola. "Cerrar sesión" olvida la contraseña para
+cambiar de cajero.
+
+Auditoría: cada cajero entra con su usuario de Odoo y el pedido POS queda a su
+nombre con el medio real; no deja cobrar dos veces; log local
+`caja_auditoria.jsonl`. Funciona con Odoo 17, 18 y 19 (detecta la versión).
+
+Los tres botones se asocian solos a los medios de pago de la sesión POS por su
+nombre; si no calzan, fija los nombres en `.env` (`CAJA_METODO_EFECTIVO`,
+`CAJA_METODO_TRANSFERENCIA`, `CAJA_METODO_TARJETA`).
+
+## Requisitos
+
+- Odoo 17 con Punto de Venta y una **sesión POS abierta** para la caja.
+- Cada cajero: usuario de Odoo con permiso de Punto de Venta / Usuario.
+
+## Instalar y ejecutar (Windows)
+
+```bash
+uv sync            # o: python -m venv .venv && .venv\Scripts\activate && pip install -r requirements-dev.txt
+copy .env.example .env   # y ajusta CAJA_ORIGENES
+uv run python caja_app.py
+```
+
+## Atajos
+
+| Tecla | Acción |
+|---|---|
+| F1 · F2 · F3 | Efectivo · Transferencia · Tarjeta |
+| Enter / F12 | Cobrar |
+| F5 | Actualizar la cola |
+
+## Pruebas
+
+```bash
+uv run pytest
+```
+
+## Instalador para Windows
+
+En el PC de desarrollo (una vez: `winget install JRSoftware.InnoSetup`):
+
+```bat
+build_caja.bat
+```
+
+Instala dependencias, corre las pruebas, compila con PyInstaller (`caja.spec`)
+y arma `dist\installer\CajaOdoo-Setup-<versión>.exe` con Inno Setup
+(`installer\caja.iss`). La versión sale de `pyproject.toml`.
+
+En el PC de la caja, ejecutar el Setup (no pide administrador):
+
+- Instala en `%LOCALAPPDATA%\Programs\Caja Odoo`, con acceso directo en el
+  escritorio y en el menú Inicio, desinstalador y opción de abrir al iniciar Windows.
+- Configuración: `%LOCALAPPDATA%\CajeroOdoo\.env` (menú Inicio >
+  "Configuración de la caja"). El Setup la crea desde tu `.env` (sin
+  `ODOO_USER`/`ODOO_PASSWORD`) y **no la pisa al actualizar**.
+- Log de auditoría y de errores: `%LOCALAPPDATA%\CajeroOdoo\caja_auditoria.jsonl`
+  y `caja.log`.
+- Actualizar a mano: ejecutar el nuevo Setup encima.
+
+## Publicar una versión (actualización automática)
+
+El código vive en el repo público `fernandois-dev/cajero-odoo` (el `.env` no se sube).
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+GitHub Actions (`.github/workflows/release.yml`) compila en Windows, arma
+`CajaOdoo-Setup-0.2.0.exe` y crea el Release `v0.2.0`. Las cajas instaladas lo
+detectan al abrirse (o al hacer clic en "Versión x.y.z" abajo a la izquierda),
+muestran las novedades del Release y, con "Actualizar", descargan el Setup,
+verifican su SHA-256, lo instalan en silencio y se vuelven a abrir.
+La versión sale del tag; `caja_version.py` solo se usa en desarrollo.
+
+## Archivos
+
+```
+build_caja.bat Compila y arma el instalador
+caja.spec      Receta de PyInstaller
+installer/     Script de Inno Setup
+assets/        Ícono
+actualizador.py Actualización desde GitHub Releases
+.github/       Workflow que publica los Releases
+caja_app.py    Interfaz PyQt6 (login, cola, panel de cobro)
+caja_core.py   Lógica sin interfaz: pagos/vuelto, payload POS, servicio Odoo, auditoría
+odoo_rpc.py    Cliente JSON-RPC de Odoo
+tests/         Pruebas de la lógica con un Odoo falso
+```

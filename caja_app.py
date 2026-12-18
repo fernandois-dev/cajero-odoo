@@ -1,0 +1,1521 @@
+"""
+Caja — cobra las cotizaciones de los puntos de venta (ferretería y frenos).
+
+Pantalla única y simple:
+  izquierda  → cotizaciones por cobrar (tarjetas, filtro por punto de venta)
+  derecha    → total, medio de pago (Efectivo / Transferencia / Tarjeta),
+               vuelto si es efectivo, Boleta o Factura, y botón Cobrar.
+
+Cada cajero entra con su propio usuario de Odoo: el pedido POS queda a su
+nombre y con el medio de pago real.
+
+Uso:
+    python caja_app.py
+
+Configuración (.env):
+    ODOO_URL, ODOO_DB              conexión a Odoo
+    CAJA_ORIGENES                  ej. "CAJA-01=Ferretería,CAJA-02=Frenos"
+    CAJA_POS_CONFIG                (opcional) Punto de Venta de la caja si hay varios abiertos
+    CAJA_METODO_EFECTIVO           (opcional) nombre del medio de pago en Odoo
+    CAJA_METODO_TRANSFERENCIA      (opcional)
+    CAJA_METODO_TARJETA            (opcional)
+    CAJA_LOG                       (opcional) log de auditoría local
+    CAJA_REFRESCO_SEG              (opcional) segundos entre refrescos (15)
+"""
+
+from __future__ import annotations
+
+import logging
+import logging.handlers
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+try:
+    import keyring
+except ImportError:  # la app funciona igual, solo no recuerda la sesión
+    keyring = None
+from PyQt6.QtCore import QLocale, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from caja_core import (
+    AuditLog,
+    CajaService,
+    PaymentLine,
+    PaymentMethod,
+    display_lines,
+    parse_origin_mapping,
+)
+from odoo_rpc import OdooRPC
+import actualizador
+from caja_version import __version__
+
+# ── Rutas ────────────────────────────────────────────────────────────────────
+# Instalada (PyInstaller) la app vive en una carpeta de solo lectura; la
+# configuración y los logs van a %LOCALAPPDATA%\CajeroOdoo.
+FROZEN = getattr(sys, "frozen", False)
+APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
+DATA_DIR = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "CajeroOdoo"
+ICON_PATH = RESOURCE_DIR / "assets" / "caja.ico"
+
+# Primero la config del usuario (AppData), luego la que viene junto a la app.
+load_dotenv(DATA_DIR / ".env")
+load_dotenv(APP_DIR / ".env")
+if not FROZEN:
+    load_dotenv()   # desarrollo: .env de la carpeta actual
+
+ODOO_URL = os.getenv("ODOO_URL", "http://localhost:8069").rstrip("/")
+ODOO_DB = os.getenv("ODOO_DB", "odoo")
+ORIGINS = parse_origin_mapping(os.getenv("CAJA_ORIGENES", "CAJA-01=Ferretería,CAJA-02=Frenos"))
+POS_CONFIG = os.getenv("CAJA_POS_CONFIG", "")
+AUDIT_PATH = os.getenv("CAJA_LOG") or str(DATA_DIR / "caja_auditoria.jsonl" if FROZEN else "caja_auditoria.jsonl")
+REFRESH_SECONDS = int(os.getenv("CAJA_REFRESCO_SEG", "15"))
+METHOD_NAMES = {
+    "efectivo": os.getenv("CAJA_METODO_EFECTIVO", ""),
+    "transferencia": os.getenv("CAJA_METODO_TRANSFERENCIA", ""),
+    "tarjeta": os.getenv("CAJA_METODO_TARJETA", ""),
+}
+
+def _setup_logging():
+    handlers: list[logging.Handler] = []
+    if FROZEN:   # sin consola: los errores quedan en AppData\CajeroOdoo\caja.log
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.handlers.RotatingFileHandler(
+            DATA_DIR / "caja.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"))
+    else:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s")
+
+
+_setup_logging()
+log = logging.getLogger("caja")
+
+# ── Tema ─────────────────────────────────────────────────────────────────────
+
+FONT = "'Segoe UI Variable Text', 'Segoe UI', 'Inter', sans-serif"
+BG = "#f4f5f7"
+CARD = "#ffffff"
+INK = "#111827"
+MUTED = "#6b7280"
+LINE = "#e5e7eb"
+PRIMARY = "#4f46e5"
+PRIMARY_DARK = "#4338ca"
+PRIMARY_SOFT = "#eef2ff"
+GREEN = "#10b981"
+RED = "#ef4444"
+# Colores de los chips de origen (texto, fondo), en orden de CAJA_ORIGENES
+CHIP_COLORS = [("#b45309", "#fef3c7"), ("#b91c1c", "#fee2e2"), ("#047857", "#d1fae5"),
+               ("#1d4ed8", "#dbeafe"), ("#7e22ce", "#f3e8ff")]
+CHIP_DEFAULT = ("#374151", "#f3f4f6")
+
+QSS = f"""
+* {{ font-family: {FONT}; color: {INK}; }}
+QWidget#root, QDialog {{ background: {BG}; }}
+QFrame#panel {{ background: {CARD}; border-radius: 18px; }}
+QLabel#muted {{ color: {MUTED}; font-size: 13px; }}
+QLabel#h1 {{ font-size: 22px; font-weight: 700; }}
+QLabel#total {{ font-size: 46px; font-weight: 800; }}
+QLabel#section {{ color: {MUTED}; font-size: 12px; font-weight: 600; letter-spacing: 1px; }}
+QLabel#change {{ font-size: 30px; font-weight: 800; color: {GREEN}; }}
+QLabel#error {{ color: {RED}; font-size: 13px; font-weight: 600; }}
+QLabel#chip {{ border-radius: 9px; padding: 3px 10px; font-size: 12px; font-weight: 600; }}
+QListWidget {{ background: transparent; border: none; outline: none; }}
+QListWidget::item, QListWidget::item:selected, QListWidget::item:hover {{
+    background: transparent; border: none; }}
+QFrame#order {{ background: {CARD}; border-radius: 16px; border: 2px solid transparent; }}
+QFrame#order[selected="true"] {{ border: 2px solid {PRIMARY}; }}
+QPushButton#method {{ background: {CARD}; border: 2px solid {LINE}; border-radius: 16px; }}
+QPushButton#method:hover {{ border-color: #c7d2fe; }}
+QPushButton#method:checked {{ border: 2px solid {PRIMARY}; background: {PRIMARY_SOFT}; }}
+QPushButton#method:disabled {{ background: #f9fafb; }}
+QFrame#segwrap {{ background: #eceef1; border-radius: 12px; }}
+QPushButton#seg {{ background: transparent; border: none; border-radius: 10px; font-size: 14px;
+    font-weight: 600; padding: 10px 0; color: {MUTED}; }}
+QPushButton#seg:checked {{ background: {CARD}; color: {INK}; }}
+QLineEdit {{ background: {BG}; border: 2px solid {LINE}; border-radius: 12px; padding: 12px 14px;
+    font-size: 20px; font-weight: 600; }}
+QLineEdit:focus {{ border-color: {PRIMARY}; background: {CARD}; }}
+QLineEdit#small {{ font-size: 15px; font-weight: 500; padding: 10px 12px; }}
+QPushButton#pay {{ background: {PRIMARY}; color: white; border: none; border-radius: 16px;
+    font-size: 18px; font-weight: 700; padding: 20px; }}
+QPushButton#pay:hover {{ background: {PRIMARY_DARK}; }}
+QPushButton#pay:disabled {{ background: #c7d2fe; }}
+QPushButton#secondary {{ background: {CARD}; color: {INK}; border: 2px solid {LINE};
+    border-radius: 16px; font-size: 16px; font-weight: 600; padding: 18px; }}
+QPushButton#secondary:hover {{ background: {BG}; }}
+QPushButton#danger {{ background: {RED}; color: white; border: none; border-radius: 16px;
+    font-size: 16px; font-weight: 700; padding: 18px; }}
+QPushButton#dangerlink {{ background: transparent; border: none; color: {MUTED}; font-size: 13px;
+    font-weight: 600; padding: 8px 14px; border-radius: 8px; }}
+QPushButton#dangerlink:hover {{ background: #fef2f2; color: {RED}; }}
+QProgressBar {{ background: #eceef1; border: none; border-radius: 6px; height: 12px;
+    text-align: center; font-size: 11px; color: {MUTED}; }}
+QProgressBar::chunk {{ background: {PRIMARY}; border-radius: 6px; }}
+QPushButton#version {{ background: transparent; border: none; color: {MUTED}; font-size: 12px;
+    padding: 2px 6px; border-radius: 6px; text-align: left; }}
+QPushButton#version:hover {{ background: #e5e7eb; color: {INK}; }}
+QPushButton#ghost {{ background: transparent; border: none; color: {MUTED}; font-size: 13px;
+    font-weight: 600; padding: 6px 10px; border-radius: 8px; }}
+QPushButton#ghost:hover {{ background: #e5e7eb; color: {INK}; }}
+QScrollArea#lines, QWidget#linesbody {{ background: transparent; border: none; }}
+"""
+
+
+def money(value: float) -> str:
+    """Peso chileno: $12.345"""
+    return "$" + f"{value:,.0f}".replace(",", ".")
+
+
+def parse_money(text: str) -> float:
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return float(digits) if digits else 0.0
+
+
+def created_text(odoo_dt) -> str:
+    """Fecha y hora de creación en hora local: "Hoy 14:32", "Ayer 09:10" o "08/12 16:05"."""
+    if not odoo_dt:
+        return ""
+    try:
+        dt = datetime.strptime(str(odoo_dt)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return ""
+    local = dt.astimezone()
+    days = (datetime.now().astimezone().date() - local.date()).days
+    if days == 0:
+        return f"Hoy {local:%H:%M}"
+    if days == 1:
+        return f"Ayer {local:%H:%M}"
+    return f"{local:%d/%m %H:%M}"
+
+
+def age_text(odoo_dt) -> str:
+    if not odoo_dt:
+        return ""
+    try:
+        dt = datetime.strptime(str(odoo_dt)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        minutes = int((datetime.now(timezone.utc) - dt).total_seconds() // 60)
+    except ValueError:
+        return ""
+    if minutes < 1:
+        return "recién"
+    if minutes < 60:
+        return f"hace {minutes} min"
+    return f"hace {minutes // 60} h {minutes % 60} min"
+
+
+def chip_colors(origin: str) -> tuple[str, str]:
+    labels = list(dict.fromkeys(ORIGINS.values()))
+    if origin in labels:
+        return CHIP_COLORS[labels.index(origin) % len(CHIP_COLORS)]
+    return CHIP_DEFAULT
+
+
+def make_chip(text: str) -> QLabel:
+    fg, bg = chip_colors(text)
+    label = QLabel(text)
+    label.setObjectName("chip")
+    label.setStyleSheet(f"color:{fg}; background:{bg};")
+    return label
+
+
+def add_shadow(widget: QWidget, strong: bool = False):
+    effect = QGraphicsDropShadowEffect(widget)
+    if strong:   # diálogos: tienen que despegarse de lo que hay detrás
+        effect.setBlurRadius(60)
+        effect.setOffset(0, 16)
+        effect.setColor(QColor(17, 24, 39, 90))
+    else:
+        effect.setBlurRadius(30)
+        effect.setOffset(0, 6)
+        effect.setColor(QColor(17, 24, 39, 22))
+    widget.setGraphicsEffect(effect)
+
+
+def section(text: str) -> QLabel:
+    label = QLabel(text.upper())
+    label.setObjectName("section")
+    return label
+
+
+# ── Credenciales guardadas (Administrador de credenciales de Windows) ────────
+
+KEYRING_SERVICE = f"cajero_odoo:{ODOO_URL}:{ODOO_DB}"
+KEYRING_LAST_USER = "__ultimo_usuario__"
+
+
+def load_credentials() -> tuple[str, str]:
+    """Usuario y contraseña recordados en este equipo ('' si no hay)."""
+    if not keyring:
+        return "", ""
+    try:
+        user = keyring.get_password(KEYRING_SERVICE, KEYRING_LAST_USER) or ""
+        password = keyring.get_password(KEYRING_SERVICE, user) if user else ""
+        return user, password or ""
+    except Exception as exc:
+        log.warning("No se pudieron leer las credenciales guardadas: %s", exc)
+        return "", ""
+
+
+def save_credentials(user: str, password: str) -> None:
+    if not keyring:
+        return
+    try:
+        keyring.set_password(KEYRING_SERVICE, KEYRING_LAST_USER, user)
+        keyring.set_password(KEYRING_SERVICE, user, password)
+    except Exception as exc:
+        log.warning("No se pudieron guardar las credenciales: %s", exc)
+
+
+def forget_password(user: str) -> None:
+    """Olvida la contraseña (deja el usuario sugerido para el próximo ingreso)."""
+    if not keyring or not user:
+        return
+    try:
+        keyring.delete_password(KEYRING_SERVICE, user)
+    except Exception:
+        pass
+
+
+def classify_methods(methods: list[PaymentMethod]) -> dict[str, PaymentMethod | None]:
+    """
+    Asocia los tres botones a los medios de pago de la sesión POS.
+    Usa los nombres del .env si están; si no, los adivina por el nombre.
+    """
+    def by_name(name: str):
+        name = name.lower().strip()
+        return next((m for m in methods if m.name.lower().strip() == name), None) if name else None
+
+    def guess(words):
+        return next((m for m in methods if any(w in m.name.lower() for w in words)), None)
+
+    return {
+        "efectivo": by_name(METHOD_NAMES["efectivo"]) or next((m for m in methods if m.is_cash), None)
+                    or guess(["efectivo", "cash"]),
+        "transferencia": by_name(METHOD_NAMES["transferencia"]) or guess(["transf", "banco", "bank"]),
+        "tarjeta": by_name(METHOD_NAMES["tarjeta"]) or guess(["tarjeta", "débito", "debito", "crédito",
+                                                              "credito", "card", "transbank", "redcompra"]),
+    }
+
+
+# ── Diálogos con el estilo de la app ─────────────────────────────────────────
+
+class StyledDialog(QDialog):
+    """Diálogo sin marco de Windows: tarjeta blanca redondeada con sombra."""
+
+    def __init__(self, parent: QWidget | None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setModal(True)
+        self.card = QFrame()
+        self.card.setObjectName("panel")
+        self.card.setStyleSheet(f"QFrame#panel {{ border: 1px solid {LINE}; }}")
+        add_shadow(self.card, strong=True)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(40, 40, 40, 40)
+        outer.addWidget(self.card)
+        self.body = QVBoxLayout(self.card)
+        self.body.setContentsMargins(32, 28, 32, 28)
+        self.body.setSpacing(10)
+
+    def exec(self) -> int:
+        """Oscurece la ventana de atrás mientras el diálogo está abierto."""
+        overlay = None
+        host = self.parentWidget().window() if self.parentWidget() else None
+        if host:
+            overlay = QWidget(host)
+            overlay.setStyleSheet("background: rgba(17, 24, 39, 0.45);")
+            overlay.setGeometry(host.rect())
+            overlay.show()
+            overlay.raise_()
+        try:
+            return super().exec()
+        finally:
+            if overlay:
+                overlay.deleteLater()
+
+    def add_buttons(self, ok_text: str, cancel_text: str | None = None, ok_style: str = "pay"):
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        if cancel_text:
+            cancel = QPushButton(cancel_text)
+            cancel.setObjectName("secondary")
+            cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+            cancel.clicked.connect(self.reject)
+            row.addWidget(cancel, 1)
+            self.cancel_btn = cancel
+        ok = QPushButton(ok_text)
+        ok.setObjectName(ok_style)
+        ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ok_btn = ok
+        ok.setDefault(True)
+        ok.setAutoDefault(True)
+        ok.clicked.connect(self.accept)
+        row.addWidget(ok, 2 if cancel_text else 1)
+        self.body.addSpacing(8)
+        self.body.addLayout(row)
+        if cancel_text and ok_style == "danger":
+            # Acción destructiva: Enter no debe ejecutarla por accidente.
+            ok.setDefault(False)
+            ok.setAutoDefault(False)
+            cancel.setDefault(True)
+            cancel.setFocus()
+        else:
+            ok.setFocus()
+
+
+def _detail_row(label: str, value: str, value_style: str = "") -> QHBoxLayout:
+    row = QHBoxLayout()
+    left = QLabel(label)
+    left.setObjectName("muted")
+    left.setStyleSheet("font-size:14px;")
+    right = QLabel(value)
+    right.setStyleSheet(f"font-size:15px; font-weight:600; {value_style}")
+    row.addWidget(left)
+    row.addStretch()
+    row.addWidget(right)
+    return row
+
+
+class ConfirmChargeDialog(StyledDialog):
+    def __init__(self, parent, order: dict, payment: PaymentLine, to_invoice: bool, change: float):
+        super().__init__(parent)
+        self.setFixedWidth(460)
+        self.body.addWidget(section("Confirmar cobro"))
+        total = QLabel(money(order["amount_total"]))
+        total.setObjectName("total")
+        self.body.addWidget(total)
+        self.body.addSpacing(4)
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background:{LINE};")
+        self.body.addWidget(sep)
+        self.body.addLayout(_detail_row("Pedido", order["name"]))
+        self.body.addLayout(_detail_row("Medio de pago", payment.method_name))
+        if payment.is_cash:
+            self.body.addLayout(_detail_row("Recibido", money(payment.amount)))
+        elif payment.reference:
+            self.body.addLayout(_detail_row("N° de operación", payment.reference))
+        self.body.addLayout(_detail_row("Documento", "Factura" if to_invoice else "Boleta"))
+        if change:
+            box = QFrame()
+            box.setStyleSheet("background:#ecfdf5; border-radius:12px;")
+            bl = QHBoxLayout(box)
+            bl.setContentsMargins(16, 12, 16, 12)
+            lab = QLabel("Vuelto a entregar")
+            lab.setStyleSheet("color:#047857; font-size:14px; font-weight:600; background:transparent;")
+            val = QLabel(money(change))
+            val.setStyleSheet(f"color:{GREEN}; font-size:24px; font-weight:800; background:transparent;")
+            bl.addWidget(lab)
+            bl.addStretch()
+            bl.addWidget(val)
+            self.body.addSpacing(4)
+            self.body.addWidget(box)
+        self.add_buttons(f"Cobrar {money(order['amount_total'])}", "Cancelar")
+
+
+class CancelOrderDialog(StyledDialog):
+    def __init__(self, parent, order: dict):
+        super().__init__(parent)
+        self.setFixedWidth(460)
+        self.body.addWidget(section("Anular pedido"))
+        title = QLabel(f"¿Anular {order['name']}?")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        partner = (order.get("partner_id") or [0, "Sin cliente"])[1]
+        self.body.addLayout(_detail_row("Cliente", partner))
+        self.body.addLayout(_detail_row("Total", money(order["amount_total"])))
+        note = QLabel("Se cancela en Odoo y sale de la lista. Si fue un error, "
+                      "se puede reactivar desde Odoo > Ventas.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        self.body.addSpacing(4)
+        self.body.addWidget(note)
+        self.add_buttons("Anular", "Volver", ok_style="danger")
+
+
+class UpdateDialog(StyledDialog):
+    """Aviso de versión nueva: muestra novedades, descarga con progreso e instala."""
+
+    def __init__(self, parent, act: "actualizador.Actualizacion"):
+        super().__init__(parent)
+        self.setFixedWidth(500)
+        self.act = act
+        self.installer: Path | None = None
+        self.body.addWidget(section("Actualización disponible"))
+        title = QLabel(f"Caja {act.version}")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        current = QLabel(f"Tienes la versión {__version__}")
+        current.setObjectName("muted")
+        self.body.addWidget(current)
+        if act.notas:
+            notes = QLabel(act.notas[:800])
+            notes.setWordWrap(True)
+            notes.setTextFormat(Qt.TextFormat.MarkdownText)
+            notes.setStyleSheet(f"background:{BG}; border-radius:12px; padding:12px; font-size:13px;")
+            self.body.addSpacing(4)
+            self.body.addWidget(notes)
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        self.body.addWidget(self.progress)
+        self.error = QLabel("")
+        self.error.setObjectName("error")
+        self.error.setWordWrap(True)
+        self.body.addWidget(self.error)
+        self.add_buttons("Actualizar", "Más tarde")
+        self.ok_button = self.ok_btn
+        self.later_button = self.cancel_btn
+        note = QLabel("La caja se cierra unos segundos y vuelve a abrirse sola.")
+        note.setObjectName("muted")
+        note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.addWidget(note)
+
+    def accept(self):   # "Actualizar": primero descargar, después cerrar el diálogo
+        if self.installer:
+            return super().accept()
+        self.ok_button.setEnabled(False)
+        self.later_button.setEnabled(False)
+        self.ok_button.setText("Descargando…")
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.error.clear()
+
+        signals = _Signals()
+        progress_signal = _Progress()
+        progress_signal.changed.connect(self._on_progress)
+
+        def work():
+            return actualizador.descargar(
+                self.act, DATA_DIR / "updates",
+                lambda done, total: progress_signal.changed.emit(done, total))
+
+        def done(path):
+            self.installer = path
+            super(UpdateDialog, self).accept()
+
+        def failed(msg):
+            self.progress.setVisible(False)
+            self.ok_button.setEnabled(True)
+            self.later_button.setEnabled(True)
+            self.ok_button.setText("Reintentar")
+            self.error.setText(f"No se pudo descargar: {msg}")
+
+        task = Task(work)
+        task.signals.done.connect(done)
+        task.signals.failed.connect(failed)
+        self._task = task          # que no lo recolecte el GC
+        self._progress_signal = progress_signal
+        QThreadPool.globalInstance().start(task)
+
+    def _on_progress(self, done: int, total: int):
+        if total:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(int(done * 100 / total))
+            self.progress.setFormat(f"{done / 1_048_576:.1f} de {total / 1_048_576:.1f} MB")
+
+
+class NoticeDialog(StyledDialog):
+    """Aviso simple (éxito o error) con un solo botón."""
+
+    def __init__(self, parent, title: str, message: str, kind: str = "ok", big: str = ""):
+        super().__init__(parent)
+        self.setFixedWidth(440)
+        color, soft, icon = {
+            "ok": (GREEN, "#ecfdf5", "✓"),
+            "error": (RED, "#fef2f2", "!"),
+        }.get(kind, (PRIMARY, PRIMARY_SOFT, "i"))
+        badge = QLabel(icon)
+        badge.setFixedSize(52, 52)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setStyleSheet(f"background:{soft}; color:{color}; border-radius:26px;"
+                            "font-size:24px; font-weight:800;")
+        self.body.addWidget(badge, alignment=Qt.AlignmentFlag.AlignHCenter)
+        head = QLabel(title)
+        head.setObjectName("h1")
+        head.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.addWidget(head)
+        if big:
+            b = QLabel(big)
+            b.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            b.setStyleSheet(f"font-size:40px; font-weight:800; color:{color};")
+            self.body.addWidget(b)
+        text = QLabel(message)
+        text.setObjectName("muted")
+        text.setStyleSheet("font-size:14px;")
+        text.setWordWrap(True)
+        text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.addWidget(text)
+        self.add_buttons("Entendido", ok_style="pay" if kind != "error" else "danger")
+
+
+# ── Tareas en segundo plano ──────────────────────────────────────────────────
+
+class _Signals(QObject):
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+
+class _Progress(QObject):
+    changed = pyqtSignal(int, int)
+
+
+class Task(QRunnable):
+    def __init__(self, fn, *args):
+        super().__init__()
+        self.fn, self.args = fn, args
+        self.signals = _Signals()
+
+    def run(self):
+        try:
+            result = self.fn(*self.args)
+        except Exception as exc:
+            log.exception("Error en tarea")
+            self.signals.failed.emit(str(exc))
+        else:
+            self.signals.done.emit(result)
+
+
+# ── Login ────────────────────────────────────────────────────────────────────
+
+class LoginDialog(QDialog):
+    def __init__(self, user: str = "", error: str = ""):
+        super().__init__()
+        self.setWindowTitle("Caja")
+        self.setFixedWidth(420)
+        self.rpc: OdooRPC | None = None
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+        add_shadow(panel)
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(32, 30, 32, 30)
+        v.setSpacing(10)
+        title = QLabel("Caja")
+        title.setObjectName("h1")
+        v.addWidget(title)
+        sub = QLabel("Entra con tu usuario de Odoo")
+        sub.setObjectName("muted")
+        v.addWidget(sub)
+        v.addSpacing(10)
+
+        v.addWidget(section("Usuario"))
+        self.user = QLineEdit()
+        self.user.setObjectName("small")
+        self.user.setPlaceholderText("correo@empresa.cl")
+        v.addWidget(self.user)
+        v.addWidget(section("Contraseña"))
+        self.password = QLineEdit()
+        self.password.setObjectName("small")
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.returnPressed.connect(self._login)
+        v.addWidget(self.password)
+
+        self.remember = QCheckBox("Recordar en este equipo")
+        self.remember.setChecked(True)
+        self.remember.setEnabled(keyring is not None)
+        v.addWidget(self.remember)
+
+        self.error = QLabel("")
+        self.error.setObjectName("error")
+        self.error.setWordWrap(True)
+        v.addWidget(self.error)
+
+        self.button = QPushButton("Entrar")
+        self.button.setObjectName("pay")
+        self.button.clicked.connect(self._login)
+        v.addWidget(self.button)
+
+        self.user.setText(user)
+        self.error.setText(error)
+        if user:
+            self.password.setFocus()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 24, 24, 24)
+        outer.addWidget(panel)
+
+    def _login(self):
+        if not self.user.text().strip() or not self.password.text():
+            self.error.setText("Ingresa usuario y contraseña.")
+            return
+        self.button.setEnabled(False)
+        self.button.setText("Entrando…")
+        QApplication.processEvents()
+        rpc = OdooRPC(ODOO_URL, ODOO_DB, self.user.text().strip(), self.password.text())
+        try:
+            rpc.authenticate()
+        except Exception as exc:
+            self.error.setText(f"No se pudo entrar: {exc}")
+            self.button.setEnabled(True)
+            self.button.setText("Entrar")
+            return
+        if self.remember.isChecked():
+            save_credentials(self.user.text().strip(), self.password.text())
+        else:
+            forget_password(self.user.text().strip())
+        self.rpc = rpc
+        self.accept()
+
+
+# ── Tarjeta de cotización (lista izquierda) ──────────────────────────────────
+
+class OrderCard(QFrame):
+    def __init__(self, order: dict):
+        super().__init__()
+        self.setObjectName("order")
+        self.setProperty("selected", False)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 14, 18, 14)
+        v.setSpacing(6)
+
+        top = QHBoxLayout()
+        name = QLabel(order["name"])
+        name.setStyleSheet("font-size:16px; font-weight:700;")
+        top.addWidget(name)
+        top.addStretch()
+        top.addWidget(make_chip(order.get("origin", "")))
+        v.addLayout(top)
+
+        bottom = QHBoxLayout()
+        partner = (order.get("partner_id") or [0, "Sin cliente"])[1]
+        info = QLabel(f"{partner}  ·  {created_text(order.get('create_date') or order.get('date_order'))}")
+        info.setObjectName("muted")
+        info.setMinimumWidth(1)  # que el nombre largo no empuje el total
+        info.setToolTip(info.text())
+        total = QLabel(money(order["amount_total"]))
+        total.setStyleSheet("font-size:18px; font-weight:700;")
+        bottom.addWidget(info, 1)
+        bottom.addWidget(total)
+        v.addLayout(bottom)
+
+    def set_selected(self, selected: bool):
+        self.setProperty("selected", selected)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+# ── Botón de medio de pago ───────────────────────────────────────────────────
+
+class MethodButton(QPushButton):
+    def __init__(self, icon: str, text: str, key: str):
+        super().__init__()
+        self.setObjectName("method")
+        self.setCheckable(True)
+        self.setMinimumHeight(104)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        v = QVBoxLayout(self)
+        v.setSpacing(2)
+        self.icon = QLabel(icon)
+        self.icon.setStyleSheet("font-size:28px; background:transparent;")
+        self.text = QLabel(text)
+        self.text.setStyleSheet("font-size:15px; font-weight:600; background:transparent;")
+        self.hint = QLabel(key)
+        self.hint.setStyleSheet(f"font-size:11px; color:{MUTED}; background:transparent;")
+        for w in (self.icon, self.text, self.hint):
+            w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            v.addWidget(w)
+        self.toggled.connect(self._restyle)
+
+    def _restyle(self, checked: bool):
+        color = PRIMARY if checked else INK
+        self.text.setStyleSheet(f"font-size:15px; font-weight:600; background:transparent; color:{color};")
+
+
+# ── Panel de cobro (derecha) ─────────────────────────────────────────────────
+
+# ── Productos de la venta ──────────────────────────────────────────────────────
+
+class ProductsList(QWidget):
+    """Productos de la venta: columna izquierda dentro del panel de la venta."""
+    QTY_WIDTH = 56
+    TOTAL_WIDTH = 96
+
+    def __init__(self):
+        super().__init__()
+        self.order_id: int | None = None
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        header = QHBoxLayout()
+        header.addWidget(section("Productos"))
+        header.addStretch()
+        self.count = QLabel("")
+        self.count.setObjectName("muted")
+        header.addWidget(self.count)
+        v.addLayout(header)
+
+        self.stack = QStackedWidget()
+        self.message = QLabel("")
+        self.message.setObjectName("muted")
+        self.message.setWordWrap(True)
+        self.message.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.stack.addWidget(self.message)
+
+        table = QWidget()
+        tv = QVBoxLayout(table)
+        tv.setContentsMargins(0, 0, 0, 0)
+        tv.setSpacing(0)
+        tv.addWidget(self._row("Cant.", "Producto", "Total", header=True))
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("lines")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tv.addWidget(self.scroll, 1)
+        self.stack.addWidget(table)
+        v.addWidget(self.stack, 1)
+        self.clear()
+
+    def _row(self, qty: str, name: str, total: str, header: bool = False) -> QFrame:
+        row = QFrame()
+        row.setObjectName("linehead" if header else "line")
+        row.setStyleSheet(f"QFrame#{row.objectName()} {{ border: none; "
+                          f"border-bottom: {2 if header else 1}px solid {LINE}; }}")
+        h = QHBoxLayout(row)
+        h.setContentsMargins(6, 6 if header else 10, 6, 6 if header else 10)
+        h.setSpacing(12)
+        labels = []
+        for text, width, align in (
+            (qty, self.QTY_WIDTH, Qt.AlignmentFlag.AlignRight),
+            (name, None, Qt.AlignmentFlag.AlignLeft),
+            (total, self.TOTAL_WIDTH, Qt.AlignmentFlag.AlignRight),
+        ):
+            label = QLabel(text)
+            label.setAlignment(align | Qt.AlignmentFlag.AlignTop)
+            if width:
+                label.setFixedWidth(width)
+            else:
+                label.setWordWrap(True)
+                label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            h.addWidget(label, 0 if width else 1)
+            labels.append(label)
+        if header:
+            for label in labels:
+                label.setObjectName("section")
+        else:
+            labels[0].setStyleSheet("font-size:15px; font-weight:700;")
+            labels[1].setStyleSheet("font-size:15px;")
+            labels[2].setStyleSheet("font-size:15px;")
+        return row
+
+    def _show_message(self, text: str):
+        self.message.setText(text)
+        self.stack.setCurrentIndex(0)
+
+    def clear(self):
+        self.order_id = None
+        self.count.setText("")
+        self._show_message("Elige una cotización para ver sus productos")
+
+    def load(self, order: dict):
+        self.order_id = order["id"]
+        self.count.setText("")
+        self._show_message("Cargando productos…")
+
+    def set_lines(self, order_id: int, rows: list[dict]):
+        """Muestra los productos del pedido (llegan en segundo plano)."""
+        if self.order_id != order_id:
+            return   # el cajero ya eligió otro pedido
+        items = display_lines(rows)
+        if not items:
+            self._show_message("El pedido no tiene productos.")
+            return
+        body = QWidget()
+        body.setObjectName("linesbody")
+        bv = QVBoxLayout(body)
+        bv.setContentsMargins(0, 0, 0, 0)
+        bv.setSpacing(0)
+        for line in items:
+            bv.addWidget(self._row(line.qty, line.name, money(line.total)))
+        bv.addStretch()
+        self.scroll.setWidget(body)   # reemplaza (y libera) las filas anteriores
+        self.stack.setCurrentIndex(1)
+        n = len(items)
+        self.count.setText(f"{n} línea{'s' if n != 1 else ''}")
+
+    def set_error(self, order_id: int, msg: str):
+        if self.order_id == order_id:
+            self._show_message(f"No se pudieron cargar los productos:\n{msg}")
+
+
+class SalePanel(QFrame):
+    """La venta seleccionada: encabezado, productos (izquierda) y cobro (derecha)."""
+    charge_requested = pyqtSignal(object, bool)   # PaymentLine, factura?
+    cancel_requested = pyqtSignal()
+
+    def __init__(self, cashier: str):
+        super().__init__()
+        self.setObjectName("panel")
+        add_shadow(self)
+        self.order: dict | None = None
+        self.methods: dict[str, PaymentMethod | None] = {}
+
+        self.stack = QStackedWidget()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.stack)
+
+        # Estado vacío
+        empty = QWidget()
+        ev = QVBoxLayout(empty)
+        ev.addStretch()
+        icon = QLabel("🧾")
+        icon.setStyleSheet("font-size:48px;")
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        msg = QLabel("Elige una cotización para cobrarla")
+        msg.setStyleSheet(f"font-size:17px; font-weight:600; color:{MUTED};")
+        msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ev.addWidget(icon)
+        ev.addWidget(msg)
+        ev.addStretch()
+        self.stack.addWidget(empty)
+
+        # Cobro
+        body = QWidget()
+        v = QVBoxLayout(body)
+        v.setContentsMargins(36, 30, 36, 30)
+        v.setSpacing(10)
+
+        top = QHBoxLayout()
+        self.title = QLabel("")
+        self.title.setObjectName("h1")
+        self.chip_holder = QHBoxLayout()
+        top.addWidget(self.title)
+        top.addSpacing(10)
+        top.addLayout(self.chip_holder)
+        top.addStretch()
+        cashier_label = QLabel(f"Cajero: {cashier}")
+        cashier_label.setObjectName("muted")
+        top.addWidget(cashier_label)
+        v.addLayout(top)
+        self.subtitle = QLabel("")
+        self.subtitle.setObjectName("muted")
+        v.addWidget(self.subtitle)
+        v.addSpacing(14)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(28)
+        v.addLayout(cols, 1)
+        self.products = ProductsList()
+        cols.addWidget(self.products, 1)
+        divider = QFrame()
+        divider.setFixedWidth(1)
+        divider.setStyleSheet(f"background:{LINE};")
+        cols.addWidget(divider)
+        pay_col = QWidget()
+        pay_col.setMinimumWidth(400)
+        cols.addWidget(pay_col, 1)
+        v = QVBoxLayout(pay_col)   # desde aquí, la columna de cobro
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(10)
+
+        v.addWidget(section("Total a pagar"))
+        self.total = QLabel("")
+        self.total.setObjectName("total")
+        v.addWidget(self.total)
+        v.addSpacing(8)
+
+        v.addWidget(section("Medio de pago"))
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        self.method_group = QButtonGroup(self)
+        self.method_group.setExclusive(True)
+        self.buttons = {
+            "efectivo": MethodButton("💵", "Efectivo", "F1"),
+            "transferencia": MethodButton("🏦", "Transferencia", "F2"),
+            "tarjeta": MethodButton("💳", "Tarjeta", "F3"),
+        }
+        for key, btn in self.buttons.items():
+            self.method_group.addButton(btn)
+            btn.clicked.connect(lambda _=False, k=key: self.select_method(k))
+            row.addWidget(btn)
+        v.addLayout(row)
+        v.addSpacing(8)
+
+        # Detalle según medio: efectivo → recibido/vuelto ; otros → N° de operación
+        self.detail = QStackedWidget()
+        self.detail.setFixedHeight(100)
+        cash = QWidget()
+        ch = QHBoxLayout(cash)
+        ch.setContentsMargins(0, 0, 0, 0)
+        ch.setSpacing(18)
+        col_a = QVBoxLayout()
+        col_a.addWidget(section("Recibido"))
+        self.received = QLineEdit()
+        self.received.setPlaceholderText("$0")
+        self.received.textEdited.connect(self._on_received_edited)
+        self.received.returnPressed.connect(self._emit_charge)
+        col_a.addWidget(self.received)
+        col_a.addStretch()
+        col_b = QVBoxLayout()
+        col_b.addWidget(section("Vuelto"))
+        self.change = QLabel("$0")
+        self.change.setObjectName("change")
+        col_b.addWidget(self.change)
+        col_b.addStretch()
+        ch.addLayout(col_a, 1)
+        ch.addLayout(col_b, 1)
+        self.detail.addWidget(cash)
+
+        ref = QWidget()
+        rv = QVBoxLayout(ref)
+        rv.setContentsMargins(0, 0, 0, 0)
+        self.ref_label = section("N° de operación (opcional)")
+        rv.addWidget(self.ref_label)
+        self.reference = QLineEdit()
+        self.reference.setObjectName("small")
+        self.reference.setPlaceholderText("Voucher o comprobante")
+        self.reference.returnPressed.connect(self._emit_charge)
+        rv.addWidget(self.reference)
+        rv.addStretch()
+        self.detail.addWidget(ref)
+        pick = QLabel("Elige cómo pagó el cliente  (F1 · F2 · F3)")
+        pick.setObjectName("muted")
+        pick.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.detail.addWidget(pick)
+        v.addWidget(self.detail)
+
+        v.addWidget(section("Documento"))
+        seg = QFrame()
+        seg.setObjectName("segwrap")
+        sh = QHBoxLayout(seg)
+        sh.setContentsMargins(4, 4, 4, 4)
+        sh.setSpacing(4)
+        self.doc_group = QButtonGroup(seg)
+        self.rb_boleta = QPushButton("Boleta")
+        self.rb_factura = QPushButton("Factura")
+        for b in (self.rb_boleta, self.rb_factura):
+            b.setObjectName("seg")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.doc_group.addButton(b)
+            sh.addWidget(b)
+        self.rb_boleta.setChecked(True)
+        v.addWidget(seg)
+
+        v.addStretch()
+        self.error = QLabel("")
+        self.error.setObjectName("error")
+        self.error.setWordWrap(True)
+        v.addWidget(self.error)
+        self.pay = QPushButton("Cobrar")
+        self.pay.setObjectName("pay")
+        self.pay.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pay.clicked.connect(self._emit_charge)
+        v.addWidget(self.pay)
+        self.cancel_btn = QPushButton("Anular pedido")
+        self.cancel_btn.setObjectName("dangerlink")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setToolTip("El cliente no paga: cancela la cotización en Odoo")
+        self.cancel_btn.clicked.connect(lambda: self.order and self.cancel_requested.emit())
+        v.addWidget(self.cancel_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.stack.addWidget(body)
+
+        for key, shortcut in (("efectivo", "F1"), ("transferencia", "F2"), ("tarjeta", "F3")):
+            QShortcut(QKeySequence(shortcut), self, activated=lambda k=key: self.select_method(k))
+
+    # ── Configuración ────────────────────────────────────────────────────
+
+    def set_methods(self, methods: list[PaymentMethod]):
+        self.methods = classify_methods(methods)
+        for key, btn in self.buttons.items():
+            method = self.methods.get(key)
+            btn.setEnabled(method is not None)
+            btn.setToolTip(f"Medio en Odoo: {method.name}" if method else
+                           "No hay un medio de pago así en la sesión POS")
+
+    # ── Pedido ───────────────────────────────────────────────────────────
+
+    def clear(self):
+        self.order = None
+        self.stack.setCurrentIndex(0)
+
+    def load(self, order: dict):
+        self.order = order
+        self.stack.setCurrentIndex(1)
+        self.title.setText(order["name"])
+        while self.chip_holder.count():
+            w = self.chip_holder.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        self.chip_holder.addWidget(make_chip(order.get("origin", "")))
+        partner = (order.get("partner_id") or [0, "Sin cliente"])[1]
+        seller = (order.get("user_id") or order.get("create_uid") or [0, "—"])[1]
+        self.subtitle.setText(f"{partner}  ·  Vendedor: {seller}")
+        self.total.setText(money(order["amount_total"]))
+        self.received.clear()
+        self.reference.clear()
+        self.error.clear()
+        self.rb_boleta.setChecked(True)
+        # Sin medio preseleccionado: el cajero siempre debe elegir cómo pagó el cliente.
+        self.method_group.setExclusive(False)
+        for b in self.buttons.values():
+            b.setChecked(False)
+        self.method_group.setExclusive(True)
+        self.detail.setCurrentIndex(2)
+        self._update()
+
+    def select_method(self, key: str):
+        if not self.order or not self.methods.get(key):
+            return
+        self.buttons[key].setChecked(True)
+        is_cash = key == "efectivo"
+        self.detail.setCurrentIndex(0 if is_cash else 1)
+        (self.received if is_cash else self.reference).setFocus()
+        self.error.clear()
+        self._update()
+
+    def current_key(self) -> str | None:
+        return next((k for k, b in self.buttons.items() if b.isChecked()), None)
+
+    def _on_received_edited(self, text: str):
+        value = parse_money(text)
+        self.received.setText(money(value) if value else "")
+        self._update()
+
+    def _update(self):
+        if not self.order:
+            return
+        total = self.order["amount_total"]
+        key = self.current_key()
+        if key == "efectivo":
+            received = parse_money(self.received.text()) or total
+            change = received - total
+            self.change.setText(money(max(change, 0)))
+            self.change.setStyleSheet(f"color:{GREEN if change >= 0 else RED};")
+            ok = change >= 0
+            self.pay.setText(f"Cobrar {money(total)}" if ok else f"Faltan {money(-change)}")
+        elif key:
+            ok = True
+            self.pay.setText(f"Cobrar {money(total)}")
+        else:
+            ok = False
+            self.pay.setText("Elige el medio de pago")
+        self.pay.setEnabled(ok)
+
+    def build_payment(self) -> PaymentLine | None:
+        key = self.current_key()
+        method = self.methods.get(key) if key else None
+        if not self.order or not method:
+            return None
+        total = self.order["amount_total"]
+        if key == "efectivo":
+            amount = parse_money(self.received.text()) or total   # vacío = pago exacto
+            return PaymentLine(method.id, method.name, True, amount)
+        return PaymentLine(method.id, method.name, False, total, self.reference.text().strip())
+
+    def _emit_charge(self):
+        payment = self.build_payment()
+        if payment and self.pay.isEnabled():
+            self.charge_requested.emit(payment, self.rb_factura.isChecked())
+
+    def set_busy(self, busy: bool, text: str = "Cobrando…"):
+        self.pay.setEnabled(not busy)
+        self.cancel_btn.setEnabled(not busy)
+        if busy:
+            self.pay.setText(text)
+        else:
+            self._update()
+
+
+# ── Ventana principal ────────────────────────────────────────────────────────
+
+class CajaWindow(QWidget):
+    logged_out = pyqtSignal()
+
+    def __init__(self, rpc: OdooRPC, cashier: str):
+        super().__init__()
+        self.setObjectName("root")
+        self.rpc = rpc
+        self.cashier = cashier
+        self.audit = AuditLog(AUDIT_PATH)
+        self.service = CajaService(rpc, self.audit, ORIGINS)
+        self.pool = QThreadPool.globalInstance()
+        self.session: dict | None = None
+        self.pending: list[dict] = []
+        self.cards: dict[int, OrderCard] = {}
+        self.busy = False
+        self.filter_value = ""
+        self.last_charge = ""
+
+        self.setWindowTitle(f"Caja — {cashier}")
+        self.resize(1440, 860)
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(24)
+
+        # Izquierda
+        left = QVBoxLayout()
+        left.setSpacing(14)
+        header = QHBoxLayout()
+        title = QLabel("Por cobrar")
+        title.setObjectName("h1")
+        header.addWidget(title)
+        header.addStretch()
+        self.count = QLabel("")
+        self.count.setObjectName("muted")
+        header.addWidget(self.count)
+        refresh = QPushButton("↻")
+        refresh.setObjectName("ghost")
+        refresh.setToolTip("Actualizar (F5)")
+        refresh.clicked.connect(self.refresh_queue)
+        header.addWidget(refresh)
+        logout = QPushButton("Salir")
+        logout.setObjectName("ghost")
+        logout.setToolTip("Salir y olvidar la contraseña guardada (para cambiar de cajero)")
+        logout.clicked.connect(self._logout)
+        header.addWidget(logout)
+        left.addLayout(header)
+
+        seg = QFrame()
+        seg.setObjectName("segwrap")
+        sh = QHBoxLayout(seg)
+        sh.setContentsMargins(4, 4, 4, 4)
+        sh.setSpacing(4)
+        self.filter_group = QButtonGroup(seg)
+        for i, (label, value) in enumerate([("Todos", "")] + [(o, o) for o in dict.fromkeys(ORIGINS.values())]):
+            b = QPushButton(label)
+            b.setObjectName("seg")
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, val=value: self._set_filter(val))
+            self.filter_group.addButton(b)
+            sh.addWidget(b)
+        left.addWidget(seg)
+
+        self.list = QListWidget()
+        self.list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.list.setSpacing(5)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.currentItemChanged.connect(self._on_select)
+        left.addWidget(self.list, 1)
+
+        self.status = QLabel("Conectando…")
+        self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
+        left.addWidget(self.status)
+        self.version_btn = QPushButton(f"Versión {__version__}")
+        self.version_btn.setObjectName("version")
+        self.version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.version_btn.setToolTip("Buscar actualizaciones")
+        self.version_btn.clicked.connect(lambda: self.check_updates(manual=True))
+        left.addWidget(self.version_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        left_widget = QWidget()
+        left_widget.setLayout(left)
+        left_widget.setFixedWidth(380)
+        root.addWidget(left_widget)
+
+
+        # Derecha
+        self.panel = SalePanel(cashier)
+        self.panel.charge_requested.connect(self._charge)
+        self.panel.cancel_requested.connect(self._cancel)
+        self.products = self.panel.products
+        root.addWidget(self.panel, 1)
+
+        QShortcut(QKeySequence("F5"), self, activated=self.refresh_queue)
+        QShortcut(QKeySequence("F12"), self, activated=self.panel._emit_charge)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh_queue)
+        self.timer.start(REFRESH_SECONDS * 1000)
+
+        self.audit.write("login", cajero=cashier, cajero_uid=rpc.uid)
+        self._load_session()
+
+    def _logout(self):
+        if self.busy:
+            return
+        self._logging_out = True
+        self.timer.stop()
+        forget_password(self.rpc.user)
+        self.audit.write("logout", cajero=self.cashier, cajero_uid=self.rpc.uid)
+        self.logged_out.emit()
+        self.close()
+
+    def closeEvent(self, event):
+        event.accept()
+        if not getattr(self, "_logging_out", False):
+            QApplication.quit()   # cerrar la ventana cierra la app
+
+    # ── Utilidades ───────────────────────────────────────────────────────
+
+    def _run(self, fn, on_done, *args, on_fail=None):
+        task = Task(fn, *args)
+        task.signals.done.connect(on_done)
+        task.signals.failed.connect(on_fail or (lambda m: NoticeDialog(self, "Algo salió mal", m, "error").exec()))
+        self.pool.start(task)
+
+    # ── Sesión POS ───────────────────────────────────────────────────────
+
+    def _load_session(self):
+        def work():
+            self.service.detect_version()
+            session = self.service.get_open_session(POS_CONFIG)
+            return session, self.service.get_payment_methods(session)
+
+        def done(result):
+            first = self.session is None
+            self.session, methods = result
+            self.panel.set_methods(methods)
+            self.refresh_queue()
+            if first:
+                QTimer.singleShot(4000, self.check_updates)
+
+        def failed(msg):
+            self.status.setText(f"⚠ {msg.splitlines()[0]}  Reintentando en 30 s…")
+            QTimer.singleShot(30_000, self._load_session)
+
+        self._run(work, done, on_fail=failed)
+
+    # ── Actualizaciones ──────────────────────────────────────────────────
+
+    def check_updates(self, manual: bool = False):
+        if not actualizador.disponible():
+            if manual:
+                NoticeDialog(self, "Actualizaciones",
+                             "Las actualizaciones automáticas funcionan en la caja instalada. "
+                             "Desde el código fuente usa git pull.", kind="info").exec()
+            return
+        if manual:
+            self.version_btn.setText("Buscando…")
+
+        def done(act):
+            self.version_btn.setText(f"Versión {__version__}")
+            if act:
+                self.version_btn.setText(f"Versión {__version__}  ·  hay {act.version}")
+                self._offer_update(act)
+            elif manual:
+                NoticeDialog(self, "Estás al día", f"Tienes la última versión ({__version__}).").exec()
+
+        def failed(msg):
+            self.version_btn.setText(f"Versión {__version__}")
+            log.info("No se pudo buscar actualizaciones: %s", msg)
+            if manual:
+                NoticeDialog(self, "Sin conexión con GitHub", msg, "error").exec()
+
+        self._run(actualizador.buscar, done, __version__, on_fail=failed)
+
+    def _offer_update(self, act):
+        if self.busy:   # no interrumpir un cobro: preguntar en la próxima revisión
+            QTimer.singleShot(60_000, self.check_updates)
+            return
+        dialog = UpdateDialog(self, act)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.installer:
+            return
+        self.audit.write("actualizacion", cajero=self.cashier, desde=__version__, hacia=act.version)
+        try:
+            actualizador.aplicar(dialog.installer)
+        except Exception as exc:
+            NoticeDialog(self, "No se pudo instalar", str(exc), "error").exec()
+            return
+        self._logging_out = True     # cerrar sin pasar por el cierre normal
+        QApplication.quit()
+
+    # ── Cola ─────────────────────────────────────────────────────────────
+
+    def refresh_queue(self):
+        if not self.session or self.busy:
+            return
+        self._run(self.service.list_pending, self._set_queue,
+                  on_fail=lambda m: self.status.setText(f"⚠ No se pudo actualizar: {m}"))
+
+    def _set_queue(self, orders: list[dict]):
+        self.pending = orders
+        self._render()
+
+    def _set_filter(self, value: str):
+        self.filter_value = value
+        self._render()
+
+    def _render(self):
+        selected_id = self.panel.order["id"] if self.panel.order else None
+        orders = [o for o in self.pending if not self.filter_value or o.get("origin") == self.filter_value]
+
+        self.list.blockSignals(True)
+        self.list.clear()
+        self.cards = {}
+        for o in orders:
+            card = OrderCard(o)
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, o["id"])
+            item.setSizeHint(QSize(self.list.viewport().width() - 2 * self.list.spacing(), 84))
+            self.list.addItem(item)
+            self.list.setItemWidget(item, card)
+            self.cards[o["id"]] = card
+            if o["id"] == selected_id:
+                self.list.setCurrentItem(item)
+                card.set_selected(True)
+        self.list.blockSignals(False)
+
+        n = len(orders)
+        self.count.setText(f"{n} pendiente{'s' if n != 1 else ''}")
+        self.status.setText(
+            f"Sesión {self.session['name']}  ·  Odoo {self.service.server_version or '?'}  ·  "
+            f"actualizado {datetime.now():%H:%M}"
+            + (f"\n{self.last_charge}" if self.last_charge else "")
+        )
+        if selected_id and selected_id not in self.cards:
+            self.panel.clear()   # ya no está pendiente (cobrado o anulado)
+            self.products.clear()
+
+    def _on_select(self, current: QListWidgetItem, _previous):
+        if not current:
+            return
+        order_id = current.data(Qt.ItemDataRole.UserRole)
+        for oid, card in self.cards.items():
+            card.set_selected(oid == order_id)
+        order = next((o for o in self.pending if o["id"] == order_id), None)
+        if order:
+            self.panel.load(order)
+            self.products.load(order)
+            oid = order["id"]
+            self._run(self.service.get_order_lines,
+                      lambda rows: self.products.set_lines(oid, rows), oid,
+                      on_fail=lambda m: self.products.set_error(oid, m))
+
+    # ── Anular ───────────────────────────────────────────────────────────
+
+    def _cancel(self):
+        order = self.panel.order
+        if not order or self.busy:
+            return
+        if CancelOrderDialog(self, order).exec() != QDialog.DialogCode.Accepted:
+            return
+        self.busy = True
+        self.panel.set_busy(True, "Anulando…")
+
+        def done(_result):
+            self.busy = False
+            self.panel.set_busy(False)
+            self.panel.clear()
+            if hasattr(self, "products"):
+                self.products.clear()
+            self.last_charge = f"✕ {order['name']} anulado  ({datetime.now():%H:%M})"
+            self.status.setText(self.last_charge)
+            self.refresh_queue()
+
+        def failed(msg):
+            self.busy = False
+            self.panel.set_busy(False)
+            NoticeDialog(self, "No se pudo anular", msg, "error").exec()
+            self.refresh_queue()
+
+        self._run(self.service.cancel, done, order["id"], self.cashier, on_fail=failed)
+
+    # ── Cobro ────────────────────────────────────────────────────────────
+
+    def _charge(self, payment: PaymentLine, to_invoice: bool):
+        order = self.panel.order
+        if not order or self.busy or not self.session:
+            return
+        change = max(payment.amount - order["amount_total"], 0) if payment.is_cash else 0
+        if ConfirmChargeDialog(self, order, payment, to_invoice, change).exec() != QDialog.DialogCode.Accepted:
+            return
+
+        self.busy = True
+        self.panel.set_busy(True)
+
+        def done(_result):
+            self.busy = False
+            self.panel.set_busy(False)
+            self.panel.clear()
+            self.products.clear()
+            msg = f"{order['name']} cobrado"
+            if change:
+                msg += f"  ·  entregar vuelto {money(change)}"
+            self.last_charge = f"✓ {msg}  ({datetime.now():%H:%M})"
+            self.status.setText(self.last_charge)
+            if change:
+                NoticeDialog(self, "Cobro registrado", f"{order['name']} · entrega el vuelto al cliente",
+                             big=money(change)).exec()
+            self.refresh_queue()
+
+        def failed(msg):
+            self.busy = False
+            self.panel.set_busy(False)
+            self.panel.error.setText(msg)
+            self.refresh_queue()
+
+        self._run(self.service.charge, done,
+                  order["id"], self.session, [payment], to_invoice, self.cashier,
+                  on_fail=failed)
+
+
+def auto_login() -> tuple[OdooRPC | None, str, str]:
+    """Entra con las credenciales guardadas. Devuelve (rpc, usuario, error)."""
+    user, password = load_credentials()
+    if not (user and password):
+        return None, user, ""
+    rpc = OdooRPC(ODOO_URL, ODOO_DB, user, password)
+    try:
+        rpc.authenticate()
+        return rpc, user, ""
+    except Exception as exc:
+        log.warning("Ingreso automático falló: %s", exc)
+        return None, user, f"No se pudo entrar con la contraseña guardada: {exc}"
+
+
+def main():
+    QLocale.setDefault(QLocale(QLocale.Language.Spanish, QLocale.Country.Chile))
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    if ICON_PATH.exists():
+        from PyQt6.QtGui import QIcon
+        app.setWindowIcon(QIcon(str(ICON_PATH)))
+    sys.excepthook = lambda *exc: log.critical("Error no controlado", exc_info=exc)
+    actualizador.limpiar_descargas(DATA_DIR / "updates")
+    log.info("Caja %s iniciada (config: %s)", __version__, DATA_DIR / ".env" if (DATA_DIR / ".env").exists() else APP_DIR / ".env")
+    app.setStyleSheet(QSS)
+    app.setQuitOnLastWindowClosed(False)
+    state = {"window": None}
+
+    def start(try_saved: bool):
+        rpc, user, error = auto_login() if try_saved else (None, load_credentials()[0], "")
+        if not rpc:
+            login = LoginDialog(user, error)
+            if login.exec() != QDialog.DialogCode.Accepted or not login.rpc:
+                app.quit()
+                return
+            rpc, user = login.rpc, login.user.text().strip()
+        window = CajaWindow(rpc, user)
+        window.logged_out.connect(lambda: QTimer.singleShot(0, lambda: start(False)))
+        state["window"] = window
+        window.show()
+
+    QTimer.singleShot(0, lambda: start(True))
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

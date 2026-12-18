@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.jsonl
+build/
+dist/
+*.spec
+.pytest_cache/
+!caja.spec
