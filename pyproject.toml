@@ -1,6 +1,6 @@
 [project]
 name = "cajero-odoo"
-version = "0.1.0"
+version = "0.1.1"
 description = "App de caja: cobra las cotizaciones de los puntos de venta en Odoo con el medio de pago real (Odoo 17+)"
 requires-python = ">=3.11"
 dependencies = [

@@ -301,25 +301,46 @@ def forget_password(user: str) -> None:
         pass
 
 
+CARD_WORDS = ["tarjeta", "débito", "debito", "crédito", "credito", "card", "transbank",
+              "redcompra", "pos ", "getnet", "mercado pago", "sumup", "visa", "master"]
+TRANSFER_WORDS = ["transf", "depósito", "deposito", "banco", "bank", "cuenta"]
+
+
 def classify_methods(methods: list[PaymentMethod]) -> dict[str, PaymentMethod | None]:
     """
     Asocia los tres botones a los medios de pago de la sesión POS.
     Usa los nombres del .env si están; si no, los adivina por el nombre.
+    Un mismo medio nunca queda en dos botones, y uno de tarjeta (ej. "Transbank",
+    que contiene "bank") nunca se toma como transferencia.
     """
+    used: set[int] = set()
+
     def by_name(name: str):
         name = name.lower().strip()
         return next((m for m in methods if m.name.lower().strip() == name), None) if name else None
 
-    def guess(words):
-        return next((m for m in methods if any(w in m.name.lower() for w in words)), None)
+    def guess(words, exclude=()):
+        for m in methods:
+            low = m.name.lower() + " "
+            if m.id in used or any(x in low for x in exclude):
+                continue
+            if any(w in low for w in words):
+                return m
+        return None
 
-    return {
-        "efectivo": by_name(METHOD_NAMES["efectivo"]) or next((m for m in methods if m.is_cash), None)
-                    or guess(["efectivo", "cash"]),
-        "transferencia": by_name(METHOD_NAMES["transferencia"]) or guess(["transf", "banco", "bank"]),
-        "tarjeta": by_name(METHOD_NAMES["tarjeta"]) or guess(["tarjeta", "débito", "debito", "crédito",
-                                                              "credito", "card", "transbank", "redcompra"]),
-    }
+    def take(method):
+        if method:
+            used.add(method.id)
+        return method
+
+    result: dict[str, PaymentMethod | None] = {}
+    result["efectivo"] = take(by_name(METHOD_NAMES["efectivo"])
+                              or next((m for m in methods if m.is_cash), None)
+                              or guess(["efectivo", "cash"]))
+    result["tarjeta"] = take(by_name(METHOD_NAMES["tarjeta"]) or guess(CARD_WORDS))
+    result["transferencia"] = take(by_name(METHOD_NAMES["transferencia"])
+                                   or guess(TRANSFER_WORDS, exclude=CARD_WORDS))
+    return {k: result[k] for k in ("efectivo", "transferencia", "tarjeta")}
 
 
 # ── Diálogos con el estilo de la app ─────────────────────────────────────────
@@ -742,9 +763,16 @@ class MethodButton(QPushButton):
             w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             v.addWidget(w)
         self.toggled.connect(self._restyle)
+        self.missing = False
+        self.key_hint = key
+
+    def set_missing(self, missing: bool):
+        self.missing = missing
+        self.hint.setText("No configurado" if missing else self.key_hint)
+        self._restyle(self.isChecked())
 
     def _restyle(self, checked: bool):
-        color = PRIMARY if checked else INK
+        color = PRIMARY if checked else (MUTED if getattr(self, "missing", False) else INK)
         self.text.setStyleSheet(f"font-size:15px; font-weight:600; background:transparent; color:{color};")
 
 
@@ -876,6 +904,8 @@ class SalePanel(QFrame):
         add_shadow(self)
         self.order: dict | None = None
         self.methods: dict[str, PaymentMethod | None] = {}
+        self.all_methods: list[PaymentMethod] = []
+        self._selected_key: str | None = None
 
         self.stack = QStackedWidget()
         outer = QVBoxLayout(self)
@@ -1044,12 +1074,29 @@ class SalePanel(QFrame):
     # ── Configuración ────────────────────────────────────────────────────
 
     def set_methods(self, methods: list[PaymentMethod]):
+        self.all_methods = methods
         self.methods = classify_methods(methods)
+        log.info("Medios de pago de la sesión: %s  ->  botones: %s",
+                 [m.name for m in methods],
+                 {k: (m.name if m else None) for k, m in self.methods.items()})
         for key, btn in self.buttons.items():
             method = self.methods.get(key)
-            btn.setEnabled(method is not None)
+            # Queda clicable aunque falte: al hacer clic explica qué configurar.
+            btn.set_missing(method is None)
             btn.setToolTip(f"Medio en Odoo: {method.name}" if method else
-                           "No hay un medio de pago así en la sesión POS")
+                           "No hay un medio de pago así en la sesión POS (clic para ver por qué)")
+
+    def _explain_missing(self, key: str):
+        label = self.buttons[key].text.text()
+        names = ", ".join(m.name for m in getattr(self, "all_methods", [])) or "ninguno"
+        NoticeDialog(
+            self.window(), f"{label} no está disponible",
+            f"La sesión de Punto de Venta abierta en Odoo no tiene un medio de pago de "
+            f"{label.lower()}.\n\nMedios en la sesión: {names}.\n\n"
+            f"Agrégalo en Odoo > Punto de Venta > Configuración > Puntos de venta > "
+            f"(tu caja) > Métodos de pago, y vuelve a abrir la caja. Si ya existe con otro "
+            f"nombre, indícalo en la configuración: CAJA_METODO_{key.upper()}=<nombre>.",
+            kind="info").exec()
 
     # ── Pedido ───────────────────────────────────────────────────────────
 
@@ -1075,6 +1122,7 @@ class SalePanel(QFrame):
         self.error.clear()
         self.rb_boleta.setChecked(True)
         # Sin medio preseleccionado: el cajero siempre debe elegir cómo pagó el cliente.
+        self._selected_key = None
         self.method_group.setExclusive(False)
         for b in self.buttons.values():
             b.setChecked(False)
@@ -1083,8 +1131,17 @@ class SalePanel(QFrame):
         self._update()
 
     def select_method(self, key: str):
-        if not self.order or not self.methods.get(key):
+        if not self.order:
             return
+        if not self.methods.get(key):
+            # Deshacer el check que puso el clic y dejar el medio que estaba elegido.
+            self.method_group.setExclusive(False)
+            for k, b in self.buttons.items():
+                b.setChecked(k == self._selected_key)
+            self.method_group.setExclusive(True)
+            self._explain_missing(key)
+            return
+        self._selected_key = key
         self.buttons[key].setChecked(True)
         is_cash = key == "efectivo"
         self.detail.setCurrentIndex(0 if is_cash else 1)
