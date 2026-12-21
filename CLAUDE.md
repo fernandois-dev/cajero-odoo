@@ -5,6 +5,7 @@ Cobra los sale.order que crean los puntos de venta (`pos_odoo`, campo client_ord
 creando pos.order en la sesión POS abierta: `create_from_ui` en Odoo 17, `sync_from_ui` en 18+ (se detecta la versión al entrar).
 Diseño: pantalla única simple (cola de tarjetas + panel con Efectivo/Transferencia/Tarjeta y Boleta/Factura), un medio de pago por cobro o pago mixto (F4: varios medios, solo el efectivo da vuelto).
 
+- Cierre de caja: `post_closing_cash_details` → `update_closing_control_state_session` → `close_session_from_ui`; apertura: `pos.session.create` + `set_opening_control` (17: `set_cashbox_pos`). Una sesión abierta antes de hoy se considera pendiente de cierre.
 - La lógica va en `caja_core.py` (sin Qt, probada con pytest); la UI en `caja_app.py`.
 - Nunca preseleccionar ni fijar un medio de pago, ni cobrar en lote: cada cobro lo hace un cajero con su usuario.
 - Interfaz y mensajes en español; nombres de código en inglés.

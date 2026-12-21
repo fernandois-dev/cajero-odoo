@@ -19,6 +19,13 @@ Una sola pantalla:
 - **Pago mixto** (F4): divide el cobro entre varios medios, por ejemplo
   $2.000 en efectivo y el resto con tarjeta. Cada fila tiene su monto y un
   botón **Resto** que completa lo que falta. Solo el efectivo puede dar vuelto.
+- **Cierre de caja** (abajo a la izquierda): muestra las ventas de la sesión, lo
+  cobrado por medio de pago y cuánto efectivo debería haber; el cajero ingresa
+  el efectivo contado y la app muestra si cuadra, sobra o falta. Al confirmar,
+  cierra la sesión POS en Odoo (que contabiliza ventas, pagos y la diferencia).
+  Después ofrece **abrir la caja** del día con el fondo inicial.
+- Si la sesión quedó abierta de un día anterior, al entrar la app avisa y
+  ofrece cerrarla antes de cobrar (se puede postergar; queda un aviso visible).
 
 Sesión: la primera vez se entra con usuario y contraseña de Odoo; con
 "Recordar en este equipo" quedan en el Administrador de credenciales de Windows

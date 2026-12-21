@@ -64,10 +64,13 @@ from PyQt6.QtWidgets import (
 from caja_core import (
     AuditLog,
     CajaService,
+    ClosingSummary,
     PaymentLine,
     PaymentMethod,
     display_lines,
     parse_origin_mapping,
+    session_local_start,
+    session_needs_closing,
     summarize_payments,
 )
 from odoo_rpc import OdooRPC
@@ -191,6 +194,11 @@ QPushButton#toggle {{ background: transparent; border: none; color: {PRIMARY}; f
 QPushButton#toggle:hover {{ text-decoration: underline; }}
 QPushButton#ghost {{ background: transparent; border: none; color: {MUTED}; font-size: 13px;
     font-weight: 600; padding: 6px 10px; border-radius: 8px; }}
+QFrame#banner_warn {{ background: #fffbeb; border: 1px solid #fcd34d; border-radius: 12px; }}
+QFrame#banner_closed {{ background: {PRIMARY_SOFT}; border: 1px solid #c7d2fe; border-radius: 12px; }}
+QPushButton#bannerbtn {{ background: {INK}; color: white; border: none; border-radius: 8px;
+    padding: 6px 12px; font-size: 13px; font-weight: 600; }}
+QPushButton#bannerbtn:hover {{ background: #374151; }}
 QPushButton#ghost:hover {{ background: #e5e7eb; color: {INK}; }}
 QScrollArea#lines, QWidget#linesbody {{ background: transparent; border: none; }}
 """
@@ -264,6 +272,18 @@ def add_shadow(widget: QWidget, strong: bool = False):
         effect.setOffset(0, 6)
         effect.setColor(QColor(17, 24, 39, 22))
     widget.setGraphicsEffect(effect)
+
+
+DIAS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+
+
+def when_text(dt: datetime | None) -> str:
+    """'hoy a las 09:12', 'ayer a las 18:40' o 'vie 19/12 a las 09:12'."""
+    if not dt:
+        return "sin fecha"
+    days = (datetime.now().date() - dt.date()).days
+    day = "hoy" if days == 0 else "ayer" if days == 1 else f"{DIAS[dt.weekday()]} {dt:%d/%m}"
+    return f"{day} a las {dt:%H:%M}"
 
 
 def section(text: str) -> QLabel:
@@ -376,6 +396,9 @@ class StyledDialog(QDialog):
 
     def exec(self) -> int:
         """Oscurece la ventana de atrás mientras el diálogo está abierto."""
+        # Que el contenido no quede apretado (Qt subestima los textos con salto de línea).
+        screen = self.screen().availableGeometry().height() if self.screen() else 2000
+        self.setMinimumHeight(min(self.sizeHint().height(), screen))
         overlay = None
         host = self.parentWidget().window() if self.parentWidget() else None
         if host:
@@ -495,6 +518,172 @@ class CancelOrderDialog(StyledDialog):
         self.body.addSpacing(4)
         self.body.addWidget(note)
         self.add_buttons("Anular", "Volver", ok_style="danger")
+
+
+class MoneyInput(QLineEdit):
+    """Campo de monto en pesos: muestra $12.345 mientras se escribe."""
+
+    def __init__(self, value: float | None = None, big: bool = True):
+        super().__init__()
+        self.setPlaceholderText("$0")
+        self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if big:
+            self.setStyleSheet("font-size:26px; font-weight:700; padding:6px 14px;")
+            self.setMinimumHeight(60)
+        self.textEdited.connect(self._format)
+        if value:
+            self.setText(money(value))
+
+    def _format(self, text: str):
+        v = parse_money(text)
+        self.setText(money(v) if v else ("$0" if text.strip("$ ") == "0" else ""))
+
+    def value(self) -> float | None:
+        """None si está vacío (todavía no se ingresa)."""
+        return parse_money(self.text()) if self.text().strip() else None
+
+
+def _separator() -> QFrame:
+    sep = QFrame()
+    sep.setFixedHeight(1)
+    sep.setStyleSheet(f"background:{LINE};")
+    return sep
+
+
+class CloseCashDialog(StyledDialog):
+    """Cierre de caja con arqueo: muestra lo esperado y pide el efectivo contado."""
+
+    def __init__(self, parent, session: dict, summary: ClosingSummary, pending: bool):
+        super().__init__(parent)
+        self.setFixedWidth(540)
+        self.summary = summary
+        self.body.setSpacing(6)
+        self.body.setContentsMargins(32, 24, 32, 22)
+        self.body.addWidget(section("Cierre de caja"))
+        head = QHBoxLayout()
+        title = QLabel(f"Sesión {session.get('name', '')}")
+        title.setObjectName("h1")
+        head.addWidget(title)
+        head.addStretch()
+        opened = QLabel(f"abierta {when_text(session_local_start(session))}")
+        opened.setObjectName("muted")
+        head.addWidget(opened)
+        self.body.addLayout(head)
+        if pending:
+            box = QFrame()
+            box.setStyleSheet("background:#fffbeb; border-radius:10px;")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(12, 10, 12, 10)
+            warn = QLabel("Esta caja quedó sin cerrar. Ciérrala antes de cobrar hoy para que "
+                          "las ventas de cada día queden separadas.")
+            warn.setWordWrap(True)
+            warn.setStyleSheet("background:transparent; color:#92400e; font-size:13px;")
+            bl.addWidget(warn)
+            self.body.addWidget(box)
+        self.body.addSpacing(2)
+        n = summary.orders_count
+        self.body.addLayout(_detail_row("Ventas", f"{n} pedido{'s' if n != 1 else ''}  ·  {money(summary.orders_amount)}"))
+        for m in summary.other_methods:
+            if m["count"] or m["amount"]:
+                self.body.addLayout(_detail_row(f"{m['name']} ({m['count']})", money(m["amount"])))
+        self.body.addWidget(_separator())
+
+        if summary.has_cash:
+            self.body.addWidget(section("Efectivo"))
+            self.body.addLayout(_detail_row("Fondo inicial", money(summary.cash_opening)))
+            self.body.addLayout(_detail_row("Cobros en efectivo", money(summary.cash_payments)))
+            if summary.cash_moves:
+                sign = "+" if summary.cash_moves > 0 else "-"
+                self.body.addLayout(_detail_row("Ingresos / retiros", sign + money(abs(summary.cash_moves))))
+            self.body.addLayout(_detail_row("Debería haber en caja", money(summary.expected_cash),
+                                            "font-size:17px; font-weight:800;"))
+        self.body.addSpacing(6)
+        label = QLabel("¿Cuánto efectivo hay en la caja?")
+        label.setStyleSheet("font-size:15px; font-weight:700;")
+        self.body.addWidget(label)
+        self.counted = MoneyInput()
+        self.counted.textChanged.connect(self._update)
+        self.body.addWidget(self.counted)
+        self.diff = QLabel("")
+        self.diff.setMinimumHeight(42)
+        self.body.addWidget(self.diff)
+        self.notes = QLineEdit()
+        self.notes.setObjectName("small")
+        self.notes.setPlaceholderText("Nota (opcional)")
+        self.body.addWidget(self.notes)
+        foot = QLabel("Al cerrar, Odoo contabiliza las ventas y pagos. No se puede deshacer.")
+        foot.setObjectName("muted")
+        foot.setWordWrap(True)
+        foot.setStyleSheet("font-size:12px;")
+        self.body.addWidget(foot)
+        self.add_buttons("Cerrar caja", "Ahora no")
+        # Cerrar no se deshace: Enter no lo ejecuta, hay que hacer clic.
+        self.ok_btn.setDefault(False)
+        self.ok_btn.setAutoDefault(False)
+        self.counted.setFocus()
+        self._update()
+
+    def _update(self):
+        counted = self.counted.value()
+        self.ok_btn.setEnabled(counted is not None)
+        if counted is None:
+            self.diff.setText("")
+            self.diff.setStyleSheet("")
+            return
+        if not self.summary.has_cash:
+            text, fg, bg = "Queda anotado en el cierre.", MUTED, BG
+        else:
+            d = self.summary.difference(counted)
+            if abs(d) < 1:
+                text, fg, bg = "✓ Cuadra", "#047857", "#ecfdf5"
+            elif d > 0:
+                text, fg, bg = f"Sobran {money(d)}", "#b45309", "#fffbeb"
+            else:
+                text, fg, bg = f"Faltan {money(-d)}", "#b91c1c", "#fef2f2"
+            self.notes.setPlaceholderText("Nota (opcional)" if abs(d) < 1 else "¿Por qué la diferencia? (opcional)")
+        self.diff.setText(text)
+        self.diff.setStyleSheet(f"border-radius:10px; padding:10px 14px; font-size:15px; font-weight:700;"
+                                f"color:{fg}; background:{bg};")
+
+    def values(self) -> tuple[float, str]:
+        return self.counted.value() or 0.0, self.notes.text().strip()
+
+
+class OpenCashDialog(StyledDialog):
+    """Apertura del día: pide el fondo inicial (efectivo con que parte la caja)."""
+
+    def __init__(self, parent, suggested: float):
+        super().__init__(parent)
+        self.setFixedWidth(460)
+        self.body.addWidget(section("Abrir caja"))
+        now = datetime.now()
+        title = QLabel(f"Caja de hoy, {DIAS[now.weekday()]} {now:%d/%m}")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        hint = QLabel("La caja está cerrada. Cuenta el efectivo con que parte el día (fondo inicial).")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        self.body.addWidget(hint)
+        self.body.addSpacing(4)
+        label = QLabel("Fondo inicial")
+        label.setStyleSheet("font-size:15px; font-weight:700;")
+        self.body.addWidget(label)
+        self.amount = MoneyInput(suggested)
+        if not suggested:
+            self.amount.setText("$0")
+        self.body.addWidget(self.amount)
+        if suggested:
+            s = QLabel(f"Sugerido: lo contado en el último cierre ({money(suggested)}).")
+            s.setObjectName("muted")
+            s.setStyleSheet("font-size:12px;")
+            self.body.addWidget(s)
+        self.add_buttons("Abrir caja", "Ahora no")
+        self.amount.setFocus()
+        self.amount.selectAll()
+        self.amount.textChanged.connect(lambda: self.ok_btn.setEnabled(self.amount.value() is not None))
+
+    def value(self) -> float:
+        return self.amount.value() or 0.0
 
 
 class UpdateDialog(StyledDialog):
@@ -1243,6 +1432,11 @@ class SalePanel(QFrame):
 
     def _explain_missing(self, key: str):
         label = self.buttons[key].text.text()
+        if not getattr(self, "all_methods", None):
+            NoticeDialog(self.window(), "La caja está cerrada",
+                         "Abre la caja (botón «Abrir caja» a la izquierda) para empezar a cobrar.",
+                         kind="info").exec()
+            return
         names = ", ".join(m.name for m in getattr(self, "all_methods", [])) or "ninguno"
         NoticeDialog(
             self.window(), f"{label} no está disponible",
@@ -1434,7 +1628,9 @@ class CajaWindow(QWidget):
         self.audit = AuditLog(AUDIT_PATH)
         self.service = CajaService(rpc, self.audit, ORIGINS)
         self.pool = QThreadPool.globalInstance()
-        self.session: dict | None = None
+        self.session: dict | None = None        # sesión abierta donde se cobra
+        self.live_session: dict | None = None   # sesión sin cerrar (abierta o a medio cerrar)
+        self.prompted = False                   # ya se ofreció cerrar/abrir al entrar
         self.pending: list[dict] = []
         self.cards: dict[int, OrderCard] = {}
         self.busy = False
@@ -1488,6 +1684,23 @@ class CajaWindow(QWidget):
             sh.addWidget(b)
         left.addWidget(seg)
 
+        # Aviso de caja sin cerrar / caja cerrada
+        self.banner = QFrame()
+        bl = QHBoxLayout(self.banner)
+        bl.setContentsMargins(14, 10, 10, 10)
+        bl.setSpacing(10)
+        self.banner_text = QLabel("")
+        self.banner_text.setWordWrap(True)
+        self.banner_text.setStyleSheet("background:transparent; font-size:13px; font-weight:600;")
+        bl.addWidget(self.banner_text, 1)
+        self.banner_btn = QPushButton("")
+        self.banner_btn.setObjectName("bannerbtn")
+        self.banner_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.banner_btn.clicked.connect(self._banner_action)
+        bl.addWidget(self.banner_btn)
+        self.banner.setVisible(False)
+        left.addWidget(self.banner)
+
         self.list = QListWidget()
         self.list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.list.setSpacing(5)
@@ -1504,7 +1717,17 @@ class CajaWindow(QWidget):
         self.version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.version_btn.setToolTip("Buscar actualizaciones")
         self.version_btn.clicked.connect(lambda: self.check_updates(manual=True))
-        left.addWidget(self.version_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.version_btn)
+        bottom.addStretch()
+        self.close_btn = QPushButton("🔒  Cerrar caja")
+        self.close_btn.setObjectName("ghost")
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setToolTip("Cierre del día con arqueo de efectivo")
+        self.close_btn.setEnabled(False)
+        self.close_btn.clicked.connect(lambda: self._close_cash())
+        bottom.addWidget(self.close_btn)
+        left.addLayout(bottom)
 
         left_widget = QWidget()
         left_widget.setLayout(left)
@@ -1557,22 +1780,136 @@ class CajaWindow(QWidget):
     def _load_session(self):
         def work():
             self.service.detect_version()
-            session = self.service.get_open_session(POS_CONFIG)
-            return session, self.service.get_payment_methods(session)
+            session = self.service.find_session(POS_CONFIG)
+            methods = (self.service.get_payment_methods(session)
+                       if session and session["state"] == "opened" else None)
+            return session, methods
 
         def done(result):
-            first = self.session is None
-            self.session, methods = result
-            self.panel.set_methods(methods)
+            session, methods = result
+            first = not self.prompted
+            self.prompted = True
+            self.live_session = session if session and session["state"] != "opening_control" else None
+            self.session = session if methods is not None else None
+            if methods is not None:
+                self.panel.set_methods(methods)
+            self.close_btn.setEnabled(self.live_session is not None)
+            self._update_banner()
             self.refresh_queue()
             if first:
-                QTimer.singleShot(4000, self.check_updates)
+                if self.live_session and session_needs_closing(self.live_session):
+                    QTimer.singleShot(300, lambda: self._close_cash(pending=True))
+                elif not self.live_session:
+                    QTimer.singleShot(300, self._open_cash)
+                else:
+                    QTimer.singleShot(4000, self.check_updates)
 
         def failed(msg):
             self.status.setText(f"⚠ {msg.splitlines()[0]}  Reintentando en 30 s…")
             QTimer.singleShot(30_000, self._load_session)
 
         self._run(work, done, on_fail=failed)
+
+    def _update_banner(self):
+        if self.live_session and session_needs_closing(self.live_session):
+            when = when_text(session_local_start(self.live_session))
+            self.banner.setObjectName("banner_warn")
+            self.banner_text.setText(f"⚠  La caja abierta {when} no se ha cerrado.")
+            self.banner_text.setStyleSheet("background:transparent; font-size:13px; font-weight:600; color:#92400e;")
+            self.banner_btn.setText("Cerrar ahora")
+            self.banner.setVisible(True)
+        elif not self.live_session:
+            self.banner.setObjectName("banner_closed")
+            self.banner_text.setText("Caja cerrada. Ábrela para empezar a cobrar.")
+            self.banner_text.setStyleSheet(f"background:transparent; font-size:13px; font-weight:600; color:{PRIMARY_DARK};")
+            self.banner_btn.setText("Abrir caja")
+            self.banner.setVisible(True)
+        else:
+            self.banner.setVisible(False)
+        self.banner.style().unpolish(self.banner)
+        self.banner.style().polish(self.banner)
+
+    def _banner_action(self):
+        if self.live_session:
+            self._close_cash(pending=True)
+        else:
+            self._open_cash()
+
+    # ── Cierre y apertura de caja ────────────────────────────────────────
+
+    def _close_cash(self, pending: bool | None = None):
+        session = self.live_session
+        if not session or self.busy:
+            return
+        if pending is None:
+            pending = session_needs_closing(session)
+        self.busy = True
+        self.close_btn.setEnabled(False)
+
+        def got_summary(summary):
+            dialog = CloseCashDialog(self, session, summary, pending)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self.busy = False
+                self.close_btn.setEnabled(True)
+                return
+            counted, notes = dialog.values()
+            self._counted = counted
+            self.status.setText("Cerrando la caja en Odoo…")
+            self._run(self.service.close_session, closed, session, counted, self.cashier, notes,
+                      on_fail=failed)
+
+        def closed(summary):
+            self.busy = False
+            self.session = None
+            self.live_session = None
+            self.panel.clear()
+            self.products.clear()
+            counted = self._counted
+            d = summary.difference(counted) if summary.has_cash else None
+            if d is None or abs(d) < 1:
+                big, msg = "Cuadra", f"Efectivo contado {money(counted)}."
+            elif d > 0:
+                big, msg = f"+{money(d)}", f"Sobraron {money(d)}. Quedó registrado en Odoo."
+            else:
+                big, msg = f"-{money(-d)}", f"Faltaron {money(-d)}. Quedó registrado en Odoo."
+            NoticeDialog(self, f"Caja {session.get('name', '')} cerrada", msg,
+                         "ok" if d is None or abs(d) < 1 else "info", big=big).exec()
+            self._update_banner()
+            self._render()
+            self._open_cash()
+
+        def failed(msg):
+            self.busy = False
+            self.close_btn.setEnabled(True)
+            NoticeDialog(self, "No se pudo cerrar la caja", msg, "error").exec()
+            self._load_session()
+
+        self._run(self.service.closing_summary, got_summary, session["id"], on_fail=failed)
+
+    def _open_cash(self):
+        if self.live_session or self.busy:
+            return
+        self.busy = True
+
+        def got_suggested(suggested):
+            dialog = OpenCashDialog(self, suggested)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self.busy = False
+                return
+            self.status.setText("Abriendo la caja en Odoo…")
+            self._run(self.service.open_session, opened, POS_CONFIG, dialog.value(), self.cashier,
+                      on_fail=failed)
+
+        def opened(_session):
+            self.busy = False
+            self._load_session()
+
+        def failed(msg):
+            self.busy = False
+            NoticeDialog(self, "No se pudo abrir la caja", msg, "error").exec()
+            self._load_session()
+
+        self._run(self.service.suggested_opening_cash, got_suggested, POS_CONFIG, on_fail=failed)
 
     # ── Actualizaciones ──────────────────────────────────────────────────
 
@@ -1621,7 +1958,7 @@ class CajaWindow(QWidget):
     # ── Cola ─────────────────────────────────────────────────────────────
 
     def refresh_queue(self):
-        if not self.session or self.busy:
+        if not self.prompted or self.busy:
             return
         self._run(self.service.list_pending, self._set_queue,
                   on_fail=lambda m: self.status.setText(f"⚠ No se pudo actualizar: {m}"))
@@ -1657,7 +1994,7 @@ class CajaWindow(QWidget):
         n = len(orders)
         self.count.setText(f"{n} pendiente{'s' if n != 1 else ''}")
         self.status.setText(
-            f"Sesión {self.session['name']}  ·  Odoo {self.service.server_version or '?'}  ·  "
+            f"Sesión {self.session['name'] if self.session else '— (caja cerrada)'}  ·  Odoo {self.service.server_version or '?'}  ·  "
             f"actualizado {datetime.now():%H:%M}"
             + (f"\n{self.last_charge}" if self.last_charge else "")
         )
@@ -1713,7 +2050,11 @@ class CajaWindow(QWidget):
 
     def _charge(self, payments: list[PaymentLine], to_invoice: bool):
         order = self.panel.order
-        if not order or self.busy or not self.session or not payments:
+        if not order or self.busy or not payments:
+            return
+        if not self.session:
+            self.panel.error.setText("La caja está cerrada. Ábrela para cobrar." if not self.live_session
+                                     else "La sesión de la caja quedó a medio cerrar. Termina el cierre.")
             return
         summary = summarize_payments(order["amount_total"], payments)
         if not summary.ok:

@@ -353,6 +353,103 @@ def parse_pos_result(result, api: str) -> dict:
 # Registro de auditoría local
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Sesión POS: apertura, cierre y arqueo
+# ---------------------------------------------------------------------------
+
+# Estados de una sesión que todavía no se ha cerrado.
+LIVE_SESSION_STATES = ("opening_control", "opened", "closing_control")
+
+
+def _clp(value: float) -> str:
+    return "$" + f"{value:,.0f}".replace(",", ".")
+
+
+def session_local_start(session: dict) -> datetime | None:
+    """Fecha y hora local en que se abrió la sesión (Odoo la guarda en UTC)."""
+    raw = session.get("start_at")
+    if not raw:
+        return None
+    start = datetime.strptime(str(raw)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    return start.astimezone().replace(tzinfo=None)
+
+
+def session_needs_closing(session: dict | None, today=None) -> bool:
+    """
+    True si la sesión quedó pendiente de un día anterior (no se cerró al
+    terminar la jornada) o quedó a medio cerrar.
+    """
+    if not session:
+        return False
+    if session.get("state") == "closing_control":
+        return True
+    start = session_local_start(session)
+    today = today or datetime.now().date()
+    return bool(start and start.date() < today)
+
+
+@dataclass
+class ClosingSummary:
+    """Resumen para el arqueo, a partir de pos.session.get_closing_control_data."""
+    orders_count: int = 0
+    orders_amount: float = 0.0
+    has_cash: bool = False
+    cash_method: str = "Efectivo"
+    cash_opening: float = 0.0       # fondo inicial
+    cash_payments: float = 0.0      # cobros en efectivo (ya netos del vuelto)
+    cash_moves: float = 0.0         # ingresos/retiros de efectivo hechos en Odoo
+    expected_cash: float = 0.0      # lo que debería haber en la caja
+    other_methods: list = field(default_factory=list)   # [{"name", "amount", "count"}]
+
+    def difference(self, counted: float) -> float:
+        """Positivo = sobra efectivo; negativo = falta."""
+        return round(counted - self.expected_cash, 2)
+
+
+def parse_closing_data(data: dict) -> ClosingSummary:
+    """Odoo 17 usa 'other_payment_methods'; 18+ 'non_cash_payment_methods'."""
+    orders = data.get("orders_details") or {}
+    cash = data.get("default_cash_details") or {}
+    others = data.get("non_cash_payment_methods") or data.get("other_payment_methods") or []
+    return ClosingSummary(
+        orders_count=int(orders.get("quantity") or 0),
+        orders_amount=float(orders.get("amount") or 0),
+        has_cash=bool(cash),
+        cash_method=cash.get("name") or "Efectivo",
+        cash_opening=float(cash.get("opening") or 0),
+        cash_payments=float(cash.get("payment_amount") or 0),
+        cash_moves=float(sum(m.get("amount") or 0 for m in cash.get("moves") or [])),
+        expected_cash=float(cash.get("amount") or 0),
+        other_methods=[
+            {"name": m.get("name") or "", "amount": float(m.get("amount") or 0), "count": int(m.get("number") or 0)}
+            for m in others if (m.get("type") or "") != "pay_later"
+        ],
+    )
+
+
+def closing_note(cashier: str, summary: ClosingSummary, counted: float, notes: str = "") -> str:
+    """Texto que queda en las notas de cierre de la sesión en Odoo."""
+    diff = summary.difference(counted)
+    lines = [
+        f"Cierre desde la app Caja por {cashier}.",
+        f"Efectivo contado: {_clp(counted)} · esperado: {_clp(summary.expected_cash)} · "
+        f"diferencia: {'+' if diff > 0 else ''}{_clp(diff) if diff >= 0 else '-' + _clp(-diff)}",
+    ]
+    if notes.strip():
+        lines.append(notes.strip())
+    return "\n".join(lines)
+
+
+def _odoo_result_error(result) -> str | None:
+    """Los métodos *_from_ui devuelven {'successful': False, 'message': ...} si no pueden."""
+    if isinstance(result, dict) and result.get("successful") is False:
+        msg = result.get("message") or "Odoo no dejó cerrar la sesión."
+        if "draft" in msg.lower():
+            msg = "Hay pedidos POS en borrador en la sesión. Págalos o elimínalos en Odoo y vuelve a intentar."
+        return msg
+    return None
+
+
 class AuditLog:
     """
     Registro local (JSON por línea) de cada intento de cobro, exitoso o no.
@@ -626,4 +723,125 @@ class CajaService:
             self.audit.write("anulado", **base)
         except Exception as exc:
             self.audit.write("anulado_error", **base, error=str(exc))
+            raise
+
+
+    # ── Sesión: buscar, abrir y cerrar ───────────────────────────────────
+
+    SESSION_FIELDS = ["id", "name", "state", "start_at", "config_id", "payment_method_ids",
+                      "cash_register_balance_end_real"]
+
+    def _session_domain(self, config_name: str) -> list:
+        return [("config_id.name", "ilike", config_name)] if config_name else []
+
+    def find_session(self, config_name: str = "") -> dict | None:
+        """La sesión de la caja que aún no se cierra (abierta, por abrir o a medio cerrar)."""
+        rows = self.rpc.search_read(
+            "pos.session",
+            [("state", "in", list(LIVE_SESSION_STATES)), ("rescue", "=", False)]
+            + self._session_domain(config_name),
+            self.SESSION_FIELDS, order="id desc", limit=1,
+        )
+        return rows[0] if rows else None
+
+    def last_session(self, config_name: str = "") -> dict | None:
+        """La última sesión de la caja, en cualquier estado (para saber el punto de venta y el fondo)."""
+        rows = self.rpc.search_read("pos.session", self._session_domain(config_name),
+                                    self.SESSION_FIELDS, order="id desc", limit=1)
+        return rows[0] if rows else None
+
+    def find_config_id(self, config_name: str = "") -> int:
+        last = self.last_session(config_name)
+        if last and last.get("config_id"):
+            return last["config_id"][0]
+        domain = [("name", "ilike", config_name)] if config_name else []
+        configs = self.rpc.search_read("pos.config", domain, ["id", "name"], limit=1)
+        if not configs:
+            raise RuntimeError("No encontré el Punto de Venta en Odoo. Revisa CAJA_POS_CONFIG en la configuración.")
+        return configs[0]["id"]
+
+    def suggested_opening_cash(self, config_name: str = "") -> float:
+        """Fondo sugerido: el efectivo contado en el último cierre (igual que Odoo)."""
+        last = self.last_session(config_name)
+        return float((last or {}).get("cash_register_balance_end_real") or 0)
+
+    def closing_summary(self, session_id: int) -> ClosingSummary:
+        data = self.rpc.execute("pos.session", "get_closing_control_data", [[session_id]])
+        return parse_closing_data(data or {})
+
+    def _read_session(self, session_id: int) -> dict:
+        rows = self.rpc.read("pos.session", [session_id], self.SESSION_FIELDS)
+        if not rows:
+            raise RuntimeError("La sesión ya no existe en Odoo.")
+        return rows[0]
+
+    def close_session(self, session: dict, counted_cash: float, cashier_name: str, notes: str = "") -> ClosingSummary:
+        """
+        Cierra la sesión POS con arqueo, igual que el botón "Cerrar caja" de Odoo:
+        guarda el efectivo contado, deja la nota de cierre y valida la sesión
+        (Odoo genera ahí los asientos de ventas y pagos y la diferencia de caja).
+        """
+        sid = session["id"]
+        summary = self.closing_summary(sid)
+        base = {
+            "cajero": cashier_name,
+            "cajero_uid": self.rpc.uid,
+            "sesion": session.get("name"),
+            "abierta": str(session_local_start(session) or ""),
+            "pedidos": summary.orders_count,
+            "total_ventas": summary.orders_amount,
+            "efectivo_esperado": summary.expected_cash,
+            "efectivo_contado": counted_cash,
+            "diferencia": summary.difference(counted_cash),
+            "otros_medios": summary.other_methods,
+        }
+        try:
+            if counted_cash < 0:
+                raise ValueError("El efectivo contado no puede ser negativo.")
+            if self._read_session(sid)["state"] == "closed":
+                raise RuntimeError("Esa sesión ya estaba cerrada.")
+            if summary.has_cash:
+                error = _odoo_result_error(self.rpc.execute(
+                    "pos.session", "post_closing_cash_details", [[sid], counted_cash]))
+                if error:
+                    raise RuntimeError(error)
+            self.rpc.execute("pos.session", "update_closing_control_state_session",
+                             [[sid], closing_note(cashier_name, summary, counted_cash, notes)])
+            error = _odoo_result_error(self.rpc.execute("pos.session", "close_session_from_ui", [[sid]]))
+            if error:
+                raise RuntimeError(error + "\nPuedes terminar el cierre en Odoo > Punto de Venta.")
+            if self._read_session(sid)["state"] != "closed":
+                raise RuntimeError("Odoo no terminó de cerrar la sesión. Revísala en Odoo > Punto de Venta.")
+            self.audit.write("cierre_caja", **base)
+            return summary
+        except Exception as exc:
+            self.audit.write("cierre_caja_error", **base, error=str(exc))
+            raise
+
+    def open_session(self, config_name: str, opening_cash: float, cashier_name: str, notes: str = "") -> dict:
+        """Abre la sesión del día con el fondo inicial contado."""
+        base = {"cajero": cashier_name, "cajero_uid": self.rpc.uid, "fondo_inicial": opening_cash}
+        try:
+            if opening_cash < 0:
+                raise ValueError("El fondo inicial no puede ser negativo.")
+            session = self.find_session(config_name)
+            if session and session["state"] != "opening_control":
+                raise RuntimeError(f"Ya hay una sesión sin cerrar ({session['name']}). Ciérrala primero.")
+            if session:
+                sid = session["id"]
+            else:
+                created = self.rpc.execute("pos.session", "create", [
+                    {"config_id": self.find_config_id(config_name), "user_id": self.rpc.uid}])
+                sid = created[0] if isinstance(created, list) else created
+            # Odoo 17: set_cashbox_pos; 18+: set_opening_control (misma firma).
+            method = "set_opening_control" if self.detect_version() == "sync_from_ui" else "set_cashbox_pos"
+            if self._read_session(sid)["state"] == "opening_control":
+                self.rpc.execute("pos.session", method, [[sid], opening_cash, notes or ""])
+            session = self._read_session(sid)
+            if session["state"] != "opened":
+                raise RuntimeError("Odoo no abrió la sesión. Ábrela en Odoo > Punto de Venta.")
+            self.audit.write("apertura_caja", **base, sesion=session["name"])
+            return session
+        except Exception as exc:
+            self.audit.write("apertura_caja_error", **base, error=str(exc))
             raise
