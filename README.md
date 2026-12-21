@@ -19,6 +19,8 @@ Una sola pantalla:
 - **Pago mixto** (F4): divide el cobro entre varios medios, por ejemplo
   $2.000 en efectivo y el resto con tarjeta. Cada fila tiene su monto y un
   botón **Resto** que completa lo que falta. Solo el efectivo puede dar vuelto.
+- **Resumen del día** (F8, abajo a la izquierda): ventas de la sesión abierta,
+  totales por medio de pago y efectivo que debería haber, sin cerrar la caja.
 - **Cierre de caja** (abajo a la izquierda): muestra las ventas de la sesión, lo
   cobrado por medio de pago y cuánto efectivo debería haber; el cajero ingresa
   el efectivo contado y la app muestra si cuadra, sobra o falta. Al confirmar,
@@ -61,6 +63,7 @@ uv run python caja_app.py
 | F4 | Pago mixto / un solo medio |
 | Enter / F12 | Cobrar |
 | F5 | Actualizar la cola |
+| F8 | Resumen del día |
 
 ## Pruebas
 

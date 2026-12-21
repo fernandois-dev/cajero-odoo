@@ -658,6 +658,62 @@ class CloseCashDialog(StyledDialog):
         return self.counted.value() or 0.0, self.notes.text().strip()
 
 
+class DaySummaryDialog(StyledDialog):
+    """Parciales de la sesión abierta (sin cerrar la caja)."""
+
+    def __init__(self, parent, session: dict, summary: ClosingSummary):
+        super().__init__(parent)
+        self.setFixedWidth(500)
+        self.body.setSpacing(6)
+        self.body.addWidget(section("Resumen del día"))
+        head = QHBoxLayout()
+        title = QLabel(money(summary.orders_amount))
+        title.setObjectName("total")
+        head.addWidget(title)
+        head.addStretch()
+        n = summary.orders_count
+        cnt = QLabel(f"{n} venta{'s' if n != 1 else ''}")
+        cnt.setObjectName("muted")
+        cnt.setStyleSheet("font-size:15px;")
+        head.addWidget(cnt)
+        self.body.addLayout(head)
+        opened = QLabel(f"Sesión {session.get('name', '')} · abierta {when_text(session_local_start(session))}")
+        opened.setObjectName("muted")
+        self.body.addWidget(opened)
+        self.body.addWidget(_separator())
+        self.body.addWidget(section("Por medio de pago"))
+        if summary.has_cash:
+            self.body.addLayout(_detail_row(summary.cash_method, money(summary.cash_payments)))
+        for m in summary.other_methods:
+            self.body.addLayout(_detail_row(f"{m['name']} ({m['count']})", money(m["amount"])))
+        if summary.has_cash:
+            self.body.addWidget(_separator())
+            self.body.addWidget(section("Efectivo en caja"))
+            self.body.addLayout(_detail_row("Fondo inicial", money(summary.cash_opening)))
+            self.body.addLayout(_detail_row("Cobros en efectivo", money(summary.cash_payments)))
+            if summary.cash_moves:
+                sign = "+" if summary.cash_moves > 0 else "-"
+                self.body.addLayout(_detail_row("Ingresos / retiros", sign + money(abs(summary.cash_moves))))
+            box = QFrame()
+            box.setStyleSheet(f"background:{PRIMARY_SOFT}; border-radius:12px;")
+            bl = QHBoxLayout(box)
+            bl.setContentsMargins(16, 12, 16, 12)
+            lab = QLabel("Debería haber en caja")
+            lab.setStyleSheet(f"color:{PRIMARY_DARK}; font-size:14px; font-weight:600; background:transparent;")
+            val = QLabel(money(summary.expected_cash))
+            val.setStyleSheet(f"color:{PRIMARY_DARK}; font-size:24px; font-weight:800; background:transparent;")
+            bl.addWidget(lab)
+            bl.addStretch()
+            bl.addWidget(val)
+            self.body.addSpacing(4)
+            self.body.addWidget(box)
+        note = QLabel("Solo consulta: la caja sigue abierta.")
+        note.setObjectName("muted")
+        note.setStyleSheet("font-size:12px;")
+        self.body.addWidget(note)
+        self.add_buttons("Listo")
+
+
 class OpenCashDialog(StyledDialog):
     """Apertura del día: pide el fondo inicial (efectivo con que parte la caja)."""
 
@@ -1734,6 +1790,13 @@ class CajaWindow(QWidget):
         bottom = QHBoxLayout()
         bottom.addWidget(self.version_btn)
         bottom.addStretch()
+        self.summary_btn = QPushButton("📊  Resumen del día")
+        self.summary_btn.setObjectName("ghost")
+        self.summary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.summary_btn.setToolTip("Ventas y totales por medio de pago de la caja abierta (F8)")
+        self.summary_btn.setEnabled(False)
+        self.summary_btn.clicked.connect(self._show_summary)
+        bottom.addWidget(self.summary_btn)
         self.close_btn = QPushButton("🔒  Cerrar caja")
         self.close_btn.setObjectName("ghost")
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1757,6 +1820,7 @@ class CajaWindow(QWidget):
         root.addWidget(self.panel, 1)
 
         QShortcut(QKeySequence("F5"), self, activated=self.refresh_queue)
+        QShortcut(QKeySequence("F8"), self, activated=self._show_summary)
         QShortcut(QKeySequence("F12"), self, activated=self.panel._emit_charge)
 
         self.timer = QTimer(self)
@@ -1808,6 +1872,7 @@ class CajaWindow(QWidget):
             if methods is not None:
                 self.panel.set_methods(methods)
             self.close_btn.setEnabled(self.live_session is not None)
+            self.summary_btn.setEnabled(self.live_session is not None)
             self._update_banner()
             self.refresh_queue()
             if first:
@@ -1876,6 +1941,7 @@ class CajaWindow(QWidget):
             self.busy = False
             self.session = None
             self.live_session = None
+            self.summary_btn.setEnabled(False)
             self.panel.clear()
             self.products.clear()
             counted = self._counted
@@ -1899,6 +1965,22 @@ class CajaWindow(QWidget):
             self._load_session()
 
         self._run(self.service.closing_summary, got_summary, session["id"], on_fail=failed)
+
+    def _show_summary(self):
+        session = self.live_session
+        if not session:
+            return
+        self.summary_btn.setEnabled(False)
+
+        def done(summary):
+            self.summary_btn.setEnabled(self.live_session is not None)
+            DaySummaryDialog(self, session, summary).exec()
+
+        def failed(msg):
+            self.summary_btn.setEnabled(self.live_session is not None)
+            NoticeDialog(self, "No se pudo leer el resumen", msg, "error").exec()
+
+        self._run(self.service.closing_summary, done, session["id"], on_fail=failed)
 
     def _open_cash(self):
         if self.live_session or self.busy:
