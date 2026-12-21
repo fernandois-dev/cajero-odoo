@@ -180,3 +180,41 @@ def test_open_session_refuses_when_one_is_open(tmp_path):
     svc, _ = _service(rpc, tmp_path)
     with pytest.raises(RuntimeError, match="sin cerrar"):
         svc.open_session("", 0, "ana")
+
+
+def test_needs_opening_cash():
+    from caja_core import needs_opening_cash
+    s = parse_closing_data(DATA_19)
+    assert not needs_opening_cash({"state": "opened"}, s)
+    empty = parse_closing_data({"default_cash_details": {"name": "Efectivo", "amount": 5000, "opening": 0,
+                                                         "payment_amount": 5000, "moves": []}})
+    assert needs_opening_cash({"state": "opened"}, empty)
+    assert not needs_opening_cash({"state": "closing_control"}, empty)
+    assert not needs_opening_cash({"state": "opened"}, parse_closing_data({}))
+
+
+class CashMoveRPC(SessionRPC):
+    def __init__(self, legacy):
+        super().__init__()
+        self.legacy = legacy
+
+    def execute(self, model, method, args, kwargs=None):
+        if method == "try_cash_in_out":
+            self.calls.append((method, args))
+            if self.legacy and len(args) == 6:
+                raise RuntimeError("try_cash_in_out() takes 5 positional arguments but 6 were given")
+            return None
+        return super().execute(model, method, args, kwargs)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_add_opening_cash(tmp_path, legacy):
+    rpc = CashMoveRPC(legacy)
+    svc, audit = _service(rpc, tmp_path)
+    svc.add_opening_cash({"id": 7, "name": "POS/0007"}, 20000, "ana")
+    last = rpc.calls[-1][1]
+    assert last[:3] == [[7], "in", 20000]
+    assert len(last) == (5 if legacy else 6)
+    assert '"fondo_inicial"' in audit.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        svc.add_opening_cash({"id": 7}, 0, "ana")

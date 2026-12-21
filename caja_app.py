@@ -39,7 +39,7 @@ try:
     import keyring
 except ImportError:  # la app funciona igual, solo no recuerda la sesión
     keyring = None
-from PyQt6.QtCore import QLocale, QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtCore import QLocale, QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -66,6 +66,7 @@ from caja_core import (
     AuditLog,
     CajaService,
     ClosingSummary,
+    needs_opening_cash,
     PaymentLine,
     PaymentMethod,
     display_lines,
@@ -746,6 +747,38 @@ class DaySummaryDialog(StyledDialog):
         note.setStyleSheet("font-size:12px;")
         self.body.addWidget(note)
         self.add_buttons("Listo")
+
+
+class MissingFundDialog(StyledDialog):
+    """La sesión se abrió (en Odoo) sin fondo inicial: pedirlo ahora."""
+
+    def __init__(self, parent, session: dict):
+        super().__init__(parent)
+        self.setFixedWidth(520)
+        self.no_fund = False
+        self.body.addWidget(section("Fondo inicial"))
+        title = QLabel("La caja se abrió sin fondo")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        hint = QLabel(f"La sesión {session.get('name', '')} se abrió {when_text(session_local_start(session))} "
+                      "con $0 de efectivo inicial. Si la caja partió con dinero, ingrésalo para que el "
+                      "cierre cuadre.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        self.body.addWidget(hint)
+        self.body.addSpacing(4)
+        self.amount = MoneyInput()
+        self.body.addWidget(self.amount)
+        self.add_buttons("Registrar", "Sin fondo")
+        self.cancel_btn.clicked.disconnect()
+        self.cancel_btn.clicked.connect(self._no_fund)
+        self.ok_btn.setEnabled(False)
+        self.amount.textChanged.connect(lambda: self.ok_btn.setEnabled((self.amount.value() or 0) > 0))
+        self.amount.setFocus()
+
+    def _no_fund(self):
+        self.no_fund = True
+        self.reject()
 
 
 class OpenCashDialog(StyledDialog):
@@ -1917,6 +1950,7 @@ class CajaWindow(QWidget):
                 elif not self.live_session:
                     QTimer.singleShot(300, self._open_cash)
                 else:
+                    QTimer.singleShot(300, self._check_opening_cash)
                     QTimer.singleShot(4000, self.check_updates)
 
         def failed(msg):
@@ -2002,6 +2036,30 @@ class CajaWindow(QWidget):
 
         self._run(self.service.closing_summary, got_summary, session["id"], on_fail=failed)
 
+    def _check_opening_cash(self):
+        """Si la sesión se abrió sin fondo inicial (p. ej. desde Odoo), pedirlo una vez."""
+        session = self.session
+        settings = QSettings("CajeroOdoo", "Caja")
+        if not session or self.busy or settings.value(f"fondo_ok/{session['id']}", False, type=bool):
+            return
+
+        def got_summary(summary):
+            if not needs_opening_cash(session, summary) or self.busy:
+                return
+            dialog = MissingFundDialog(self, session)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                amount = dialog.amount.value() or 0
+                self._run(self.service.add_opening_cash, lambda _: done(amount), session, amount, self.cashier,
+                          on_fail=lambda m: NoticeDialog(self, "No se pudo registrar el fondo", m, "error").exec())
+            elif dialog.no_fund:
+                settings.setValue(f"fondo_ok/{session['id']}", True)
+
+        def done(amount):
+            settings.setValue(f"fondo_ok/{session['id']}", True)
+            self.status.setText(f"✓ Fondo inicial {money(amount)} registrado")
+
+        self._run(self.service.closing_summary, got_summary, session["id"], on_fail=lambda m: None)
+
     def _show_summary(self):
         session = self.live_session
         if not session:
@@ -2032,8 +2090,9 @@ class CajaWindow(QWidget):
             self._run(self.service.open_session, opened, POS_CONFIG, dialog.value(), self.cashier,
                       on_fail=failed)
 
-        def opened(_session):
+        def opened(session):
             self.busy = False
+            QSettings("CajeroOdoo", "Caja").setValue(f"fondo_ok/{session['id']}", True)
             self._load_session()
 
         def failed(msg):

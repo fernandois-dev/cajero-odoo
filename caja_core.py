@@ -427,6 +427,12 @@ def parse_closing_data(data: dict) -> ClosingSummary:
     )
 
 
+def needs_opening_cash(session: dict | None, summary: "ClosingSummary") -> bool:
+    """La sesión está abierta, maneja efectivo y no tiene fondo inicial ni ingresos de efectivo."""
+    return bool(session and session.get("state") == "opened" and summary.has_cash
+                and abs(summary.cash_opening) < 1 and abs(summary.cash_moves) < 1)
+
+
 def closing_note(cashier: str, summary: ClosingSummary, counted: float, notes: str = "") -> str:
     """Texto que queda en las notas de cierre de la sesión en Odoo."""
     diff = summary.difference(counted)
@@ -729,7 +735,7 @@ class CajaService:
     # ── Sesión: buscar, abrir y cerrar ───────────────────────────────────
 
     SESSION_FIELDS = ["id", "name", "state", "start_at", "config_id", "payment_method_ids",
-                      "cash_register_balance_end_real"]
+                      "cash_register_balance_start", "cash_register_balance_end_real"]
 
     def _session_domain(self, config_name: str) -> list:
         return [("config_id.name", "ilike", config_name)] if config_name else []
@@ -816,6 +822,31 @@ class CajaService:
             return summary
         except Exception as exc:
             self.audit.write("cierre_caja_error", **base, error=str(exc))
+            raise
+
+    def add_opening_cash(self, session: dict, amount: float, cashier_name: str) -> None:
+        """
+        Registra el fondo inicial de una sesión que ya se abrió sin él (por ejemplo,
+        abierta desde Odoo). Como la apertura ya pasó, entra como "ingreso de efectivo",
+        igual que el botón Entrada/Salida de efectivo del POS.
+        """
+        base = {"cajero": cashier_name, "cajero_uid": self.rpc.uid, "sesion": session.get("name"),
+                "fondo_inicial": amount}
+        try:
+            if amount <= 0:
+                raise ValueError("El fondo inicial debe ser mayor que cero.")
+            sid = session["id"]
+            reason = f"Fondo inicial (caja, {cashier_name})"
+            extras = {"translatedType": "Fondo", "formattedAmount": _clp(amount)}
+            try:   # Odoo 19 agregó partner_id antes de extras
+                self.rpc.execute("pos.session", "try_cash_in_out", [[sid], "in", amount, reason, False, extras])
+            except Exception as exc:
+                if "argument" not in str(exc):
+                    raise
+                self.rpc.execute("pos.session", "try_cash_in_out", [[sid], "in", amount, reason, extras])
+            self.audit.write("fondo_inicial", **base)
+        except Exception as exc:
+            self.audit.write("fondo_inicial_error", **base, error=str(exc))
             raise
 
     def open_session(self, config_name: str, opening_cash: float, cashier_name: str, notes: str = "") -> dict:
