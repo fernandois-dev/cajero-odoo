@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import math
 import os
 import sys
 from datetime import datetime, timezone
@@ -38,8 +39,8 @@ try:
     import keyring
 except ImportError:  # la app funciona igual, solo no recuerda la sesión
     keyring = None
-from PyQt6.QtCore import QLocale, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QKeySequence, QShortcut
+from PyQt6.QtCore import QLocale, QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -293,6 +294,39 @@ def when_text(dt: datetime | None) -> str:
     days = (datetime.now().date() - dt.date()).days
     day = "hoy" if days == 0 else "ayer" if days == 1 else f"{DIAS[dt.weekday()]} {dt:%d/%m}"
     return f"{day} a las {dt:%H:%M}"
+
+
+def refresh_icon(color: str, size: int = 20) -> QIcon:
+    """Ícono de actualizar dibujado a mano (el glifo ↻ se ve mal en algunas fuentes de Windows)."""
+    icon = QIcon()
+    for scale in (1, 2, 3):
+        pm = QPixmap(size * scale, size * scale)
+        pm.setDevicePixelRatio(scale)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), size * 0.11, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        m = size * 0.2
+        rect = QRectF(m, m, size - 2 * m, size - 2 * m)
+        # Arco de ~300°, abierto arriba a la derecha.
+        p.drawArc(rect, 70 * 16, 290 * 16)
+        # Punta de flecha en el extremo del arco (arriba, apuntando a la derecha).
+        cx, cy, r = size / 2, size / 2, (size - 2 * m) / 2
+        ang = math.radians(70)
+        tip = QPointF(cx + r * math.cos(ang), cy - r * math.sin(ang))
+        a = size * 0.2
+        path = QPainterPath()
+        path.moveTo(tip.x() + a * 0.9, tip.y())
+        path.lineTo(tip.x() - a * 0.35, tip.y() - a * 0.75)
+        path.lineTo(tip.x() - a * 0.35, tip.y() + a * 0.75)
+        path.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        p.drawPath(path)
+        p.end()
+        icon.addPixmap(pm)
+    return icon
 
 
 def section(text: str) -> QLabel:
@@ -1721,7 +1755,9 @@ class CajaWindow(QWidget):
         self.count.setFixedHeight(24)
         header.addWidget(self.count, alignment=Qt.AlignmentFlag.AlignVCenter)
         header.addStretch()
-        refresh = QPushButton("↻")
+        refresh = QPushButton()
+        refresh.setIcon(refresh_icon(PRIMARY, 20))
+        refresh.setIconSize(QSize(20, 20))
         refresh.setObjectName("headicon")
         refresh.setFixedSize(40, 36)
         refresh.setCursor(Qt.CursorShape.PointingHandCursor)
