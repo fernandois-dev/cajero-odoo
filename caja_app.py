@@ -199,6 +199,15 @@ QFrame#banner_closed {{ background: {PRIMARY_SOFT}; border: 1px solid #c7d2fe; b
 QPushButton#bannerbtn {{ background: {INK}; color: white; border: none; border-radius: 8px;
     padding: 6px 12px; font-size: 13px; font-weight: 600; }}
 QPushButton#bannerbtn:hover {{ background: #374151; }}
+QLabel#countpill {{ background: {PRIMARY_SOFT}; color: {PRIMARY_DARK}; border-radius: 12px;
+    padding: 0 10px; font-size: 12px; font-weight: 700; }}
+QPushButton#headbtn {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 10px; color: {INK};
+    padding: 8px 12px; font-size: 13px; font-weight: 600; }}
+QPushButton#headbtn:hover {{ background: {PRIMARY_SOFT}; border-color: #c7d2fe; color: {PRIMARY_DARK}; }}
+QPushButton#headbtn:pressed, QPushButton#headicon:pressed {{ background: #e0e7ff; }}
+QPushButton#headicon {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 10px; color: {PRIMARY};
+    font-size: 20px; font-weight: 700; padding: 0; }}
+QPushButton#headicon:hover {{ background: {PRIMARY_SOFT}; border-color: #c7d2fe; }}
 QPushButton#ghost:hover {{ background: #e5e7eb; color: {INK}; }}
 QScrollArea#lines, QWidget#linesbody {{ background: transparent; border: none; }}
 """
@@ -1651,17 +1660,22 @@ class CajaWindow(QWidget):
         title = QLabel("Por cobrar")
         title.setObjectName("h1")
         header.addWidget(title)
+        self.count = QLabel("…")
+        self.count.setObjectName("countpill")
+        self.count.setFixedHeight(24)
+        header.addWidget(self.count, alignment=Qt.AlignmentFlag.AlignVCenter)
         header.addStretch()
-        self.count = QLabel("")
-        self.count.setObjectName("muted")
-        header.addWidget(self.count)
         refresh = QPushButton("↻")
-        refresh.setObjectName("ghost")
-        refresh.setToolTip("Actualizar (F5)")
+        refresh.setObjectName("headicon")
+        refresh.setFixedSize(40, 36)
+        refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh.setToolTip("Actualizar la lista (F5)")
         refresh.clicked.connect(self.refresh_queue)
         header.addWidget(refresh)
         logout = QPushButton("Salir")
-        logout.setObjectName("ghost")
+        logout.setObjectName("headbtn")
+        logout.setFixedHeight(36)
+        logout.setCursor(Qt.CursorShape.PointingHandCursor)
         logout.setToolTip("Salir y olvidar la contraseña guardada (para cambiar de cajero)")
         logout.clicked.connect(self._logout)
         header.addWidget(logout)
