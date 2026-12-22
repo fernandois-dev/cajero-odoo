@@ -20,9 +20,9 @@ Una sola pantalla:
   $2.000 en efectivo y el resto con tarjeta. Cada fila tiene su monto y un
   botón **Resto** que completa lo que falta. Solo el efectivo puede dar vuelto.
 - **Gasto menor** (F7): saca efectivo de la caja con monto y motivo (bolsas,
-  encomienda…). Se descuenta del efectivo esperado. Con `CAJA_CUENTA_GASTOS`
-  (código de la cuenta de gastos en Odoo) queda contabilizado directo como gasto;
-  sin ella queda como salida de efectivo del POS, en la cuenta transitoria del
+  encomienda…). Se descuenta del efectivo esperado. Queda contabilizado directo
+  en la cuenta 410185 Gastos Comunes (`CAJA_CUENTA_GASTOS` para cambiarla);
+  con la variable vacía queda como salida de efectivo del POS, en la cuenta transitoria del
   diario de caja, para que contabilidad la clasifique.
 - **Resumen del día** (F8, abajo a la izquierda): ventas de la sesión abierta,
   totales por medio de pago y efectivo que debería haber, sin cerrar la caja.
