@@ -48,7 +48,8 @@ class OdooRPC:
                     debug = d.get("message", "") or d.get("debug", "")[-500:]
             raise RuntimeError(debug or str(err))
         log.debug("<- %s", str(data.get("result", ""))[:200])
-        return data["result"]
+        # Odoo omite "result" cuando el método devuelve None (p. ej. try_cash_in_out).
+        return data.get("result")
 
     def authenticate(self) -> int:
         result = self._call("/web/session/authenticate", {
