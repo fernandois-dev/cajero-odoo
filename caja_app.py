@@ -98,7 +98,7 @@ ODOO_URL = os.getenv("ODOO_URL", "http://localhost:8069").rstrip("/")
 ODOO_DB = os.getenv("ODOO_DB", "odoo")
 ORIGINS = parse_origin_mapping(os.getenv("CAJA_ORIGENES", "CAJA-01=Ferretería,CAJA-02=Frenos"))
 POS_CONFIG = os.getenv("CAJA_POS_CONFIG", "")
-EXPENSE_ACCOUNT = os.getenv("CAJA_CUENTA_GASTOS", "410185").strip()   # Gastos Comunes; vacío = cuenta transitoria
+EXPENSE_ACCOUNT = os.getenv("CAJA_CUENTA_GASTOS", "410165").strip()   # Papelería-Aseo-Gastos Diversos; vacío = cuenta transitoria
 AUDIT_PATH = os.getenv("CAJA_LOG") or str(DATA_DIR / "caja_auditoria.jsonl" if FROZEN else "caja_auditoria.jsonl")
 REFRESH_SECONDS = int(os.getenv("CAJA_REFRESCO_SEG", "15"))
 METHOD_NAMES = {

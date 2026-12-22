@@ -21,7 +21,7 @@ Una sola pantalla:
   botón **Resto** que completa lo que falta. Solo el efectivo puede dar vuelto.
 - **Gasto menor** (F7): saca efectivo de la caja con monto y motivo (bolsas,
   encomienda…). Se descuenta del efectivo esperado. Queda contabilizado directo
-  en la cuenta 410185 Gastos Comunes (`CAJA_CUENTA_GASTOS` para cambiarla);
+  en la cuenta 410165 Papelería-Aseo-Gastos Diversos (`CAJA_CUENTA_GASTOS` para cambiarla);
   con la variable vacía queda como salida de efectivo del POS, en la cuenta transitoria del
   diario de caja, para que contabilidad la clasifique.
 - **Resumen del día** (F8, abajo a la izquierda): ventas de la sesión abierta,
