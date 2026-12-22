@@ -400,6 +400,7 @@ class ClosingSummary:
     cash_moves: float = 0.0         # ingresos/retiros de efectivo hechos en Odoo
     expected_cash: float = 0.0      # lo que debería haber en la caja
     other_methods: list = field(default_factory=list)   # [{"name", "amount", "count"}]
+    moves: list = field(default_factory=list)           # [{"name", "amount"}] entradas/salidas de efectivo
 
     def difference(self, counted: float) -> float:
         """Positivo = sobra efectivo; negativo = falta."""
@@ -419,6 +420,7 @@ def parse_closing_data(data: dict) -> ClosingSummary:
         cash_opening=float(cash.get("opening") or 0),
         cash_payments=float(cash.get("payment_amount") or 0),
         cash_moves=float(sum(m.get("amount") or 0 for m in cash.get("moves") or [])),
+        moves=[{"name": m.get("name") or "", "amount": float(m.get("amount") or 0)} for m in cash.get("moves") or []],
         expected_cash=float(cash.get("amount") or 0),
         other_methods=[
             {"name": m.get("name") or "", "amount": float(m.get("amount") or 0), "count": int(m.get("number") or 0)}
@@ -824,6 +826,17 @@ class CajaService:
             self.audit.write("cierre_caja_error", **base, error=str(exc))
             raise
 
+    def _cash_move(self, session: dict, kind: str, amount: float, reason: str, label: str) -> None:
+        """Entrada/salida de efectivo del POS (queda en la cuenta transitoria del diario de caja)."""
+        sid = session["id"]
+        extras = {"translatedType": label, "formattedAmount": _clp(amount)}
+        try:   # Odoo 19 agregó partner_id antes de extras
+            self.rpc.execute("pos.session", "try_cash_in_out", [[sid], kind, amount, reason, False, extras])
+        except Exception as exc:
+            if "argument" not in str(exc):
+                raise
+            self.rpc.execute("pos.session", "try_cash_in_out", [[sid], kind, amount, reason, extras])
+
     def add_opening_cash(self, session: dict, amount: float, cashier_name: str) -> None:
         """
         Registra el fondo inicial de una sesión que ya se abrió sin él (por ejemplo,
@@ -835,18 +848,65 @@ class CajaService:
         try:
             if amount <= 0:
                 raise ValueError("El fondo inicial debe ser mayor que cero.")
-            sid = session["id"]
-            reason = f"Fondo inicial (caja, {cashier_name})"
-            extras = {"translatedType": "Fondo", "formattedAmount": _clp(amount)}
-            try:   # Odoo 19 agregó partner_id antes de extras
-                self.rpc.execute("pos.session", "try_cash_in_out", [[sid], "in", amount, reason, False, extras])
-            except Exception as exc:
-                if "argument" not in str(exc):
-                    raise
-                self.rpc.execute("pos.session", "try_cash_in_out", [[sid], "in", amount, reason, extras])
+            self._cash_move(session, "in", amount, f"Fondo inicial (caja, {cashier_name})", "Fondo")
             self.audit.write("fondo_inicial", **base)
         except Exception as exc:
             self.audit.write("fondo_inicial_error", **base, error=str(exc))
+            raise
+
+    def _expense_account_id(self, code: str) -> int:
+        rows = self.rpc.search_read("account.account", [("code", "=", code)], ["id", "name"], limit=1)
+        if not rows:
+            raise RuntimeError(f"No existe la cuenta contable {code} en Odoo (CAJA_CUENTA_GASTOS).")
+        return rows[0]["id"]
+
+    def record_expense(self, session: dict, amount: float, reason: str, cashier_name: str,
+                       expense_account: str = "") -> str:
+        """
+        Gasto menor: saca efectivo de la caja (bolsas, encomienda…). Se descuenta del
+        efectivo esperado en el resumen y en el cierre.
+
+        Con `expense_account` (código de cuenta de gasto) la salida queda contabilizada
+        directo contra esa cuenta. Sin ella, o si el usuario no tiene permiso contable,
+        se registra como salida de efectivo normal del POS, que Odoo deja en la cuenta
+        transitoria del diario de caja hasta que contabilidad la clasifique.
+        Devuelve "gasto" o "transitoria".
+        """
+        reason = reason.strip()
+        base = {"cajero": cashier_name, "cajero_uid": self.rpc.uid, "sesion": session.get("name"),
+                "monto": amount, "motivo": reason, "cuenta": expense_account or None}
+        try:
+            if amount <= 0:
+                raise ValueError("El monto debe ser mayor que cero.")
+            if not reason:
+                raise ValueError("Indica en qué se usó el dinero.")
+            if self._read_session(session["id"])["state"] != "opened":
+                raise RuntimeError("La caja no está abierta.")
+            mode = "transitoria"
+            if expense_account:
+                try:
+                    account_id = self._expense_account_id(expense_account)
+                    journal = self.rpc.read("pos.session", [session["id"]], ["cash_journal_id"])[0]["cash_journal_id"]
+                    if not journal:
+                        raise RuntimeError("La sesión no tiene diario de efectivo.")
+                    self.rpc.execute("account.bank.statement.line", "create", [{
+                        "pos_session_id": session["id"],
+                        "journal_id": journal[0],
+                        "amount": -amount,
+                        "date": datetime.now().strftime("%Y-%m-%d"),
+                        "payment_ref": f"{session.get('name', '')}-Gasto menor-{reason} ({cashier_name})",
+                        "counterpart_account_id": account_id,
+                    }])
+                    mode = "gasto"
+                except Exception as exc:
+                    log.warning("No se pudo contabilizar el gasto directo (%s); va como salida de efectivo.", exc)
+                    base["aviso"] = str(exc)
+            if mode == "transitoria":
+                self._cash_move(session, "out", amount, f"Gasto menor: {reason} ({cashier_name})", "Gasto menor")
+            self.audit.write("gasto_menor", **base, registro=mode)
+            return mode
+        except Exception as exc:
+            self.audit.write("gasto_menor_error", **base, error=str(exc))
             raise
 
     def open_session(self, config_name: str, opening_cash: float, cashier_name: str, notes: str = "") -> dict:

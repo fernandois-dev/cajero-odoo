@@ -98,6 +98,7 @@ ODOO_URL = os.getenv("ODOO_URL", "http://localhost:8069").rstrip("/")
 ODOO_DB = os.getenv("ODOO_DB", "odoo")
 ORIGINS = parse_origin_mapping(os.getenv("CAJA_ORIGENES", "CAJA-01=Ferretería,CAJA-02=Frenos"))
 POS_CONFIG = os.getenv("CAJA_POS_CONFIG", "")
+EXPENSE_ACCOUNT = os.getenv("CAJA_CUENTA_GASTOS", "").strip()   # código de la cuenta de gastos menores
 AUDIT_PATH = os.getenv("CAJA_LOG") or str(DATA_DIR / "caja_auditoria.jsonl" if FROZEN else "caja_auditoria.jsonl")
 REFRESH_SECONDS = int(os.getenv("CAJA_REFRESCO_SEG", "15"))
 METHOD_NAMES = {
@@ -726,9 +727,10 @@ class DaySummaryDialog(StyledDialog):
             self.body.addWidget(section("Efectivo en caja"))
             self.body.addLayout(_detail_row("Fondo inicial", money(summary.cash_opening)))
             self.body.addLayout(_detail_row("Cobros en efectivo", money(summary.cash_payments)))
-            if summary.cash_moves:
-                sign = "+" if summary.cash_moves > 0 else "-"
-                self.body.addLayout(_detail_row("Ingresos / retiros", sign + money(abs(summary.cash_moves))))
+            for mv in summary.moves:
+                name = mv["name"].split("-", 2)[-1] if mv["name"].count("-") >= 2 else mv["name"]
+                sign = "+" if mv["amount"] > 0 else "-"
+                self.body.addLayout(_detail_row(name[:42], sign + money(abs(mv["amount"]))))
             box = QFrame()
             box.setStyleSheet(f"background:{PRIMARY_SOFT}; border-radius:12px;")
             bl = QHBoxLayout(box)
@@ -779,6 +781,42 @@ class MissingFundDialog(StyledDialog):
     def _no_fund(self):
         self.no_fund = True
         self.reject()
+
+
+class ExpenseDialog(StyledDialog):
+    """Gasto menor: dinero que sale de la caja (bolsas, encomienda, etc.)."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedWidth(470)
+        self.body.addWidget(section("Gasto menor"))
+        title = QLabel("Sacar dinero de la caja")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        hint = QLabel("Para compras chicas pagadas con el efectivo de la caja. "
+                      "Se descuenta de lo que debería haber al cerrar.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        self.body.addWidget(hint)
+        self.body.addSpacing(4)
+        self.amount = MoneyInput()
+        self.body.addWidget(self.amount)
+        self.reason = QLineEdit()
+        self.reason.setPlaceholderText("¿En qué se usó? Ej: bolsas, encomienda")
+        self.reason.setMaxLength(80)
+        self.body.addWidget(self.reason)
+        self.add_buttons("Registrar gasto", "Cancelar")
+        self.ok_btn.setEnabled(False)
+        self.amount.textChanged.connect(self._update)
+        self.reason.textChanged.connect(self._update)
+        self.reason.returnPressed.connect(lambda: self.ok_btn.isEnabled() and self.accept())
+        self.amount.setFocus()
+
+    def _update(self):
+        self.ok_btn.setEnabled((self.amount.value() or 0) > 0 and bool(self.reason.text().strip()))
+
+    def values(self) -> tuple[float, str]:
+        return self.amount.value() or 0.0, self.reason.text().strip()
 
 
 class OpenCashDialog(StyledDialog):
@@ -1856,23 +1894,33 @@ class CajaWindow(QWidget):
         self.version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.version_btn.setToolTip("Buscar actualizaciones")
         self.version_btn.clicked.connect(lambda: self.check_updates(manual=True))
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.expense_btn = QPushButton("Gasto menor")
+        self.expense_btn.setObjectName("headbtn")
+        self.expense_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.expense_btn.setToolTip("Sacar dinero de la caja para un gasto (bolsas, encomienda…) (F7)")
+        self.expense_btn.setEnabled(False)
+        self.expense_btn.clicked.connect(self._record_expense)
+        actions.addWidget(self.expense_btn, 1)
         bottom = QHBoxLayout()
         bottom.addWidget(self.version_btn)
         bottom.addStretch()
-        self.summary_btn = QPushButton("📊  Resumen del día")
-        self.summary_btn.setObjectName("ghost")
+        self.summary_btn = QPushButton("Resumen")
+        self.summary_btn.setObjectName("headbtn")
         self.summary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.summary_btn.setToolTip("Ventas y totales por medio de pago de la caja abierta (F8)")
         self.summary_btn.setEnabled(False)
         self.summary_btn.clicked.connect(self._show_summary)
-        bottom.addWidget(self.summary_btn)
-        self.close_btn = QPushButton("🔒  Cerrar caja")
-        self.close_btn.setObjectName("ghost")
+        actions.addWidget(self.summary_btn, 1)
+        self.close_btn = QPushButton("Cerrar caja")
+        self.close_btn.setObjectName("headbtn")
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.setToolTip("Cierre del día con arqueo de efectivo")
         self.close_btn.setEnabled(False)
         self.close_btn.clicked.connect(lambda: self._close_cash())
-        bottom.addWidget(self.close_btn)
+        actions.addWidget(self.close_btn, 1)
+        left.insertLayout(left.indexOf(self.status), actions)
         left.addLayout(bottom)
 
         left_widget = QWidget()
@@ -1890,6 +1938,7 @@ class CajaWindow(QWidget):
 
         QShortcut(QKeySequence("F5"), self, activated=self.refresh_queue)
         QShortcut(QKeySequence("F8"), self, activated=self._show_summary)
+        QShortcut(QKeySequence("F7"), self, activated=self._record_expense)
         QShortcut(QKeySequence("F12"), self, activated=self.panel._emit_charge)
 
         self.timer = QTimer(self)
@@ -1942,6 +1991,7 @@ class CajaWindow(QWidget):
                 self.panel.set_methods(methods)
             self.close_btn.setEnabled(self.live_session is not None)
             self.summary_btn.setEnabled(self.live_session is not None)
+            self.expense_btn.setEnabled(self.session is not None)
             self._update_banner()
             self.refresh_queue()
             if first:
@@ -2012,6 +2062,7 @@ class CajaWindow(QWidget):
             self.session = None
             self.live_session = None
             self.summary_btn.setEnabled(False)
+            self.expense_btn.setEnabled(False)
             self.panel.clear()
             self.products.clear()
             counted = self._counted
@@ -2059,6 +2110,32 @@ class CajaWindow(QWidget):
             self.status.setText(f"✓ Fondo inicial {money(amount)} registrado")
 
         self._run(self.service.closing_summary, got_summary, session["id"], on_fail=lambda m: None)
+
+    def _record_expense(self):
+        session = self.session
+        if not session or self.busy:
+            return
+        dialog = ExpenseDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        amount, reason = dialog.values()
+        self.expense_btn.setEnabled(False)
+
+        def done(mode):
+            self.expense_btn.setEnabled(self.session is not None)
+            msg = f"Se descuenta del efectivo de la caja: {reason}."
+            if mode == "transitoria" and EXPENSE_ACCOUNT:
+                msg += ("\n\nNo se pudo cargar directo a la cuenta de gastos (falta permiso contable); "
+                        "quedó como salida de efectivo para que contabilidad la clasifique.")
+            self.status.setText(f"✓ Gasto menor {money(amount)}: {reason}  ({datetime.now():%H:%M})")
+            NoticeDialog(self, "Gasto registrado", msg, big=money(amount)).exec()
+
+        def failed(msg):
+            self.expense_btn.setEnabled(self.session is not None)
+            NoticeDialog(self, "No se pudo registrar el gasto", msg, "error").exec()
+
+        self._run(self.service.record_expense, done, session, amount, reason, self.cashier, EXPENSE_ACCOUNT,
+                  on_fail=failed)
 
     def _show_summary(self):
         session = self.live_session

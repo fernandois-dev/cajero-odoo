@@ -218,3 +218,64 @@ def test_add_opening_cash(tmp_path, legacy):
     assert '"fondo_inicial"' in audit.read_text(encoding="utf-8")
     with pytest.raises(ValueError):
         svc.add_opening_cash({"id": 7}, 0, "ana")
+
+
+class ExpenseRPC(SessionRPC):
+    def __init__(self, account=True, can_create=True):
+        super().__init__()
+        self.account, self.can_create = account, can_create
+
+    def search_read(self, model, domain, fields, **kw):
+        if model == "account.account":
+            return [{"id": 600, "name": "Gastos menores"}] if self.account else []
+        return super().search_read(model, domain, fields, **kw)
+
+    def read(self, model, ids, fields):
+        if fields == ["cash_journal_id"]:
+            return [{"cash_journal_id": [9, "Efectivo"]}]
+        return super().read(model, ids, fields)
+
+    def execute(self, model, method, args, kwargs=None):
+        if method in ("try_cash_in_out", "create") and model in ("pos.session", "account.bank.statement.line"):
+            self.calls.append((model + "." + method, args))
+            if model == "account.bank.statement.line" and not self.can_create:
+                raise RuntimeError("Access Denied")
+            return 1
+        return super().execute(model, method, args, kwargs)
+
+
+def test_expense_without_account_is_cash_out(tmp_path):
+    rpc = ExpenseRPC()
+    svc, audit = _service(rpc, tmp_path)
+    assert svc.record_expense(svc.find_session(), 3500, " bolsas ", "ana") == "transitoria"
+    name, args = rpc.calls[-1]
+    assert name == "pos.session.try_cash_in_out" and args[1:3] == ["out", 3500]
+    assert "bolsas" in args[3]
+    assert '"gasto_menor"' in audit.read_text(encoding="utf-8")
+
+
+def test_expense_with_account_posts_against_it(tmp_path):
+    rpc = ExpenseRPC()
+    svc, _ = _service(rpc, tmp_path)
+    assert svc.record_expense(svc.find_session(), 3500, "encomienda", "ana", "610100") == "gasto"
+    name, args = rpc.calls[-1]
+    assert name == "account.bank.statement.line.create"
+    vals = args[0]
+    assert vals["amount"] == -3500 and vals["counterpart_account_id"] == 600 and vals["journal_id"] == 9
+    assert vals["pos_session_id"] == 7
+
+
+def test_expense_falls_back_without_permission(tmp_path):
+    rpc = ExpenseRPC(can_create=False)
+    svc, audit = _service(rpc, tmp_path)
+    assert svc.record_expense(svc.find_session(), 1000, "bolsas", "ana", "610100") == "transitoria"
+    assert rpc.calls[-1][0] == "pos.session.try_cash_in_out"
+    assert "Access Denied" in audit.read_text(encoding="utf-8")
+
+
+def test_expense_validation(tmp_path):
+    svc, _ = _service(ExpenseRPC(), tmp_path)
+    with pytest.raises(ValueError):
+        svc.record_expense(svc.find_session(), 1000, "  ", "ana")
+    with pytest.raises(ValueError):
+        svc.record_expense(svc.find_session(), 0, "bolsas", "ana")
