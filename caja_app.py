@@ -2239,7 +2239,8 @@ class CajaWindow(QWidget):
             self.expense_btn.setEnabled(self.session is not None)
             NoticeDialog(self, "No se pudo anular el gasto", msg, "error").exec()
 
-        self._run(self.service.cancel_expense, done, session, expense, self.cashier, on_fail=failed)
+        self._run(self.service.cancel_expense, done, session, expense, self.cashier, EXPENSE_ACCOUNT,
+                  on_fail=failed)
 
     def _show_summary(self):
         session = self.live_session

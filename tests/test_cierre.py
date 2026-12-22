@@ -296,6 +296,8 @@ def test_parse_expenses_pairs_cancellations():
         ("d4e5f", "encomienda (ana)", 5000, "", False),
         ("", "cinta (ana)", 800, "", False),
     ]
+    [legacy] = parse_expenses([{"name": "POS/00121-Gasto menor-Compra de Bolsas (jan)", "amount": -1}])
+    assert legacy.account == "*" and legacy.description == "Compra de Bolsas (jan)"
 
 
 def _moves_rpc(moves):

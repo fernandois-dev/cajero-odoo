@@ -432,9 +432,10 @@ def parse_closing_data(data: dict) -> ClosingSummary:
 
 EXPENSE_LABEL = "Gasto menor"
 CANCEL_LABEL = "Anula gasto"
+LEGACY_DIRECT = "*"   # cuenta de gastos configurada (gastos de la 0.1.3)
 _MOVE_RE = re.compile(
     r"^.*?-(?P<kind>Gasto menor|Anula gasto)(?: (?P<account>\S+))?-"
-    r"(?:#(?P<tag>[0-9a-f]{5}) )?(?:Gasto menor: )?(?P<desc>.*)$"
+    r"(?:#(?P<tag>[0-9a-f]{5}) )?(?P<transit>Gasto menor: )?(?P<desc>.*)$"
 )
 
 
@@ -459,7 +460,10 @@ def parse_expenses(moves: list[dict]) -> list[Expense]:
         if m["kind"] == CANCEL_LABEL:
             cancels.append((m["tag"] or "", desc))
         elif (mv.get("amount") or 0) < 0:
-            expenses.append(Expense(m["tag"] or "", desc, abs(float(mv["amount"])), m["account"] or ""))
+            account = m["account"] or ""
+            if not m["tag"] and not account and not m["transit"]:
+                account = LEGACY_DIRECT   # 0.1.3: contabilizado directo sin anotar la cuenta en la glosa
+            expenses.append(Expense(m["tag"] or "", desc, abs(float(mv["amount"])), account))
     for tag, desc in cancels:
         for e in expenses:
             if not e.cancelled and ((tag and e.tag == tag) or (not tag and desc.startswith(e.description))):
@@ -958,7 +962,8 @@ class CajaService:
         """Gastos menores de la sesión (los anulados vienen marcados)."""
         return parse_expenses(self.closing_summary(session["id"]).moves)
 
-    def cancel_expense(self, session: dict, expense: "Expense", cashier_name: str) -> None:
+    def cancel_expense(self, session: dict, expense: "Expense", cashier_name: str,
+                       expense_account: str = "") -> None:
         """
         Quita un gasto ingresado por error. No se borra: se registra el movimiento
         contrario (el dinero vuelve a la caja y la cuenta de gasto se compensa),
@@ -973,8 +978,9 @@ class CajaService:
                 raise RuntimeError("La caja no está abierta.")
             key = f"#{expense.tag}" if expense.tag else expense.description
             text = f"{key} {expense.description if expense.tag else ''}".strip() + f" (anuló {cashier_name})"
-            if expense.account:
-                self._expense_line(session, expense.amount, CANCEL_LABEL, text, expense.account)
+            account = expense_account if expense.account == LEGACY_DIRECT else expense.account
+            if account:
+                self._expense_line(session, expense.amount, CANCEL_LABEL, text, account)
             else:
                 self._cash_move(session, "in", expense.amount, text, CANCEL_LABEL)
             try:
