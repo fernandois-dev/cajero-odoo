@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -427,6 +428,44 @@ def parse_closing_data(data: dict) -> ClosingSummary:
             for m in others if (m.get("type") or "") != "pay_later"
         ],
     )
+
+
+EXPENSE_LABEL = "Gasto menor"
+CANCEL_LABEL = "Anula gasto"
+_MOVE_RE = re.compile(
+    r"^.*?-(?P<kind>Gasto menor|Anula gasto)(?: (?P<account>\S+))?-"
+    r"(?:#(?P<tag>[0-9a-f]{5}) )?(?:Gasto menor: )?(?P<desc>.*)$"
+)
+
+
+@dataclass
+class Expense:
+    tag: str             # código corto que une el gasto con su anulación
+    description: str     # "bolsas (ana)"
+    amount: float        # positivo
+    account: str = ""    # código de cuenta si se contabilizó directo
+    cancelled: bool = False
+
+
+def parse_expenses(moves: list[dict]) -> list[Expense]:
+    """Arma la lista de gastos menores a partir de los movimientos de efectivo de la sesión."""
+    expenses: list[Expense] = []
+    cancels: list[tuple[str, str]] = []
+    for mv in moves:
+        m = _MOVE_RE.match(mv.get("name") or "")
+        if not m:
+            continue
+        desc = m["desc"].strip()
+        if m["kind"] == CANCEL_LABEL:
+            cancels.append((m["tag"] or "", desc))
+        elif (mv.get("amount") or 0) < 0:
+            expenses.append(Expense(m["tag"] or "", desc, abs(float(mv["amount"])), m["account"] or ""))
+    for tag, desc in cancels:
+        for e in expenses:
+            if not e.cancelled and ((tag and e.tag == tag) or (not tag and desc.startswith(e.description))):
+                e.cancelled = True
+                break
+    return expenses
 
 
 def needs_opening_cash(session: dict | None, summary: "ClosingSummary") -> bool:
@@ -860,6 +899,21 @@ class CajaService:
             raise RuntimeError(f"No existe la cuenta contable {code} en Odoo (CAJA_CUENTA_GASTOS).")
         return rows[0]["id"]
 
+    def _expense_line(self, session: dict, amount: float, label: str, reason: str, account_code: str) -> None:
+        """Movimiento de caja contabilizado directo contra una cuenta (sin pasar por la transitoria)."""
+        account_id = self._expense_account_id(account_code)
+        journal = self.rpc.read("pos.session", [session["id"]], ["cash_journal_id"])[0]["cash_journal_id"]
+        if not journal:
+            raise RuntimeError("La sesión no tiene diario de efectivo.")
+        self.rpc.execute("account.bank.statement.line", "create", [{
+            "pos_session_id": session["id"],
+            "journal_id": journal[0],
+            "amount": amount,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "payment_ref": f"{session.get('name', '')}-{label} {account_code}-{reason}",
+            "counterpart_account_id": account_id,
+        }])
+
     def record_expense(self, session: dict, amount: float, reason: str, cashier_name: str,
                        expense_account: str = "") -> str:
         """
@@ -872,9 +926,11 @@ class CajaService:
         transitoria del diario de caja hasta que contabilidad la clasifique.
         Devuelve "gasto" o "transitoria".
         """
-        reason = reason.strip()
+        reason = " ".join(reason.split())
+        tag = uuid.uuid4().hex[:5]
+        text = f"#{tag} {reason} ({cashier_name})"
         base = {"cajero": cashier_name, "cajero_uid": self.rpc.uid, "sesion": session.get("name"),
-                "monto": amount, "motivo": reason, "cuenta": expense_account or None}
+                "monto": amount, "motivo": reason, "cuenta": expense_account or None, "codigo": tag}
         try:
             if amount <= 0:
                 raise ValueError("El monto debe ser mayor que cero.")
@@ -885,28 +941,51 @@ class CajaService:
             mode = "transitoria"
             if expense_account:
                 try:
-                    account_id = self._expense_account_id(expense_account)
-                    journal = self.rpc.read("pos.session", [session["id"]], ["cash_journal_id"])[0]["cash_journal_id"]
-                    if not journal:
-                        raise RuntimeError("La sesión no tiene diario de efectivo.")
-                    self.rpc.execute("account.bank.statement.line", "create", [{
-                        "pos_session_id": session["id"],
-                        "journal_id": journal[0],
-                        "amount": -amount,
-                        "date": datetime.now().strftime("%Y-%m-%d"),
-                        "payment_ref": f"{session.get('name', '')}-Gasto menor-{reason} ({cashier_name})",
-                        "counterpart_account_id": account_id,
-                    }])
+                    self._expense_line(session, -amount, EXPENSE_LABEL, text, expense_account)
                     mode = "gasto"
                 except Exception as exc:
                     log.warning("No se pudo contabilizar el gasto directo (%s); va como salida de efectivo.", exc)
                     base["aviso"] = str(exc)
             if mode == "transitoria":
-                self._cash_move(session, "out", amount, f"Gasto menor: {reason} ({cashier_name})", "Gasto menor")
+                self._cash_move(session, "out", amount, text, EXPENSE_LABEL)
             self.audit.write("gasto_menor", **base, registro=mode)
             return mode
         except Exception as exc:
             self.audit.write("gasto_menor_error", **base, error=str(exc))
+            raise
+
+    def list_expenses(self, session: dict) -> list["Expense"]:
+        """Gastos menores de la sesión (los anulados vienen marcados)."""
+        return parse_expenses(self.closing_summary(session["id"]).moves)
+
+    def cancel_expense(self, session: dict, expense: "Expense", cashier_name: str) -> None:
+        """
+        Quita un gasto ingresado por error. No se borra: se registra el movimiento
+        contrario (el dinero vuelve a la caja y la cuenta de gasto se compensa),
+        así en Odoo quedan los dos registros como rastro.
+        """
+        base = {"cajero": cashier_name, "cajero_uid": self.rpc.uid, "sesion": session.get("name"),
+                "monto": expense.amount, "motivo": expense.description, "codigo": expense.tag}
+        try:
+            if expense.cancelled:
+                raise RuntimeError("Ese gasto ya estaba anulado.")
+            if self._read_session(session["id"])["state"] != "opened":
+                raise RuntimeError("La caja no está abierta.")
+            key = f"#{expense.tag}" if expense.tag else expense.description
+            text = f"{key} {expense.description if expense.tag else ''}".strip() + f" (anuló {cashier_name})"
+            if expense.account:
+                self._expense_line(session, expense.amount, CANCEL_LABEL, text, expense.account)
+            else:
+                self._cash_move(session, "in", expense.amount, text, CANCEL_LABEL)
+            try:
+                self.rpc.execute("pos.session", "message_post", [[session["id"]]], {
+                    "body": f"Gasto menor anulado desde la caja por {cashier_name}: "
+                            f"{expense.description} ({_clp(expense.amount)})."})
+            except Exception as exc:   # la nota es un extra
+                log.warning("No se pudo dejar la nota en la sesión: %s", exc)
+            self.audit.write("gasto_menor_anulado", **base)
+        except Exception as exc:
+            self.audit.write("gasto_menor_anulado_error", **base, error=str(exc))
             raise
 
     def open_session(self, config_name: str, opening_cash: float, cashier_name: str, notes: str = "") -> dict:

@@ -279,3 +279,69 @@ def test_expense_validation(tmp_path):
         svc.record_expense(svc.find_session(), 1000, "  ", "ana")
     with pytest.raises(ValueError):
         svc.record_expense(svc.find_session(), 0, "bolsas", "ana")
+
+
+def test_parse_expenses_pairs_cancellations():
+    from caja_core import parse_expenses
+    moves = [
+        {"name": "POS/0007-Fondo-Fondo inicial (caja, ana)", "amount": 20000},
+        {"name": "POS/0007-Gasto menor 410165-#a1b2c bolsas (ana)", "amount": -3500},
+        {"name": "POS/0007-Gasto menor-#d4e5f encomienda (ana)", "amount": -5000},
+        {"name": "POS/0007-Anula gasto 410165-#a1b2c bolsas (ana) (anuló pedro)", "amount": 3500},
+        {"name": "POS/0007-Gasto menor-Gasto menor: cinta (ana)", "amount": -800},   # formato 0.1.3
+    ]
+    e = parse_expenses(moves)
+    assert [(x.tag, x.description, x.amount, x.account, x.cancelled) for x in e] == [
+        ("a1b2c", "bolsas (ana)", 3500, "410165", True),
+        ("d4e5f", "encomienda (ana)", 5000, "", False),
+        ("", "cinta (ana)", 800, "", False),
+    ]
+
+
+def _moves_rpc(moves):
+    rpc = ExpenseRPC()
+    orig = rpc.execute
+
+    def execute(model, method, args, kwargs=None):
+        if method == "get_closing_control_data":
+            d = dict(DATA_19)
+            d["default_cash_details"] = dict(DATA_19["default_cash_details"], moves=moves)
+            return d
+        if method == "message_post":
+            rpc.calls.append(("message_post", args))
+            return 1
+        return orig(model, method, args, kwargs)
+    rpc.execute = execute
+    return rpc
+
+
+def test_cancel_expense_direct_and_transit(tmp_path):
+    rpc = _moves_rpc([
+        {"name": "POS/0007-Gasto menor 410165-#a1b2c bolsas (ana)", "amount": -3500},
+        {"name": "POS/0007-Gasto menor-#d4e5f encomienda (ana)", "amount": -5000},
+    ])
+    svc, audit = _service(rpc, tmp_path)
+    session = svc.find_session()
+    direct, transit = svc.list_expenses(session)
+    svc.cancel_expense(session, direct, "pedro")
+    name, args = [c for c in rpc.calls if c[0] != "message_post"][-1]
+    assert name == "account.bank.statement.line.create"
+    assert args[0]["amount"] == 3500 and args[0]["counterpart_account_id"] == 600
+    assert args[0]["payment_ref"] == "POS/0007-Anula gasto 410165-#a1b2c bolsas (ana) (anuló pedro)"
+    svc.cancel_expense(session, transit, "pedro")
+    name, args = [c for c in rpc.calls if c[0] != "message_post"][-1]
+    assert name == "pos.session.try_cash_in_out" and args[1:3] == ["in", 5000]
+    assert '"gasto_menor_anulado"' in audit.read_text(encoding="utf-8")
+    transit.cancelled = True
+    with pytest.raises(RuntimeError, match="ya estaba anulado"):
+        svc.cancel_expense(session, transit, "pedro")
+
+
+def test_record_expense_ref_roundtrip(tmp_path):
+    from caja_core import parse_expenses
+    rpc = ExpenseRPC()
+    svc, _ = _service(rpc, tmp_path)
+    svc.record_expense(svc.find_session(), 3500, "bolsas  grandes", "ana", "410165")
+    ref = rpc.calls[-1][1][0]["payment_ref"]
+    [e] = parse_expenses([{"name": ref, "amount": -3500}])
+    assert e.description == "bolsas grandes (ana)" and e.account == "410165" and len(e.tag) == 5

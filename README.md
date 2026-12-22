@@ -23,7 +23,9 @@ Una sola pantalla:
   encomienda…). Se descuenta del efectivo esperado. Queda contabilizado directo
   en la cuenta 410165 Papelería-Aseo-Gastos Diversos (`CAJA_CUENTA_GASTOS` para cambiarla);
   con la variable vacía queda como salida de efectivo del POS, en la cuenta transitoria del
-  diario de caja, para que contabilidad la clasifique.
+  diario de caja, para que contabilidad la clasifique. En la misma ventana se
+  ven los gastos de la caja abierta y se puede **quitar** uno ingresado por
+  error: no se borra, se registra el movimiento contrario (queda el rastro).
 - **Resumen del día** (F8, abajo a la izquierda): ventas de la sesión abierta,
   totales por medio de pago y efectivo que debería haber, sin cerrar la caja.
 - **Cierre de caja** (abajo a la izquierda): muestra las ventas de la sesión, lo

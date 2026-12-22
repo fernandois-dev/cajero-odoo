@@ -66,7 +66,9 @@ from caja_core import (
     AuditLog,
     CajaService,
     ClosingSummary,
+    Expense,
     needs_opening_cash,
+    parse_expenses,
     PaymentLine,
     PaymentMethod,
     display_lines,
@@ -727,10 +729,17 @@ class DaySummaryDialog(StyledDialog):
             self.body.addWidget(section("Efectivo en caja"))
             self.body.addLayout(_detail_row("Fondo inicial", money(summary.cash_opening)))
             self.body.addLayout(_detail_row("Cobros en efectivo", money(summary.cash_payments)))
-            for mv in summary.moves:
+            expenses = [e for e in parse_expenses(summary.moves) if not e.cancelled]
+            other = [mv for mv in summary.moves
+                     if "-Gasto menor" not in mv["name"] and "-Anula gasto" not in mv["name"]]
+            for mv in other:
                 name = mv["name"].split("-", 2)[-1] if mv["name"].count("-") >= 2 else mv["name"]
                 sign = "+" if mv["amount"] > 0 else "-"
                 self.body.addLayout(_detail_row(name[:42], sign + money(abs(mv["amount"]))))
+            if expenses:
+                n = len(expenses)
+                self.body.addLayout(_detail_row(f"Gastos menores ({n})",
+                                                "-" + money(sum(e.amount for e in expenses))))
             box = QFrame()
             box.setStyleSheet(f"background:{PRIMARY_SOFT}; border-radius:12px;")
             bl = QHBoxLayout(box)
@@ -784,11 +793,12 @@ class MissingFundDialog(StyledDialog):
 
 
 class ExpenseDialog(StyledDialog):
-    """Gasto menor: dinero que sale de la caja (bolsas, encomienda, etc.)."""
+    """Gasto menor: dinero que sale de la caja (bolsas, encomienda, etc.) y lista de los de hoy."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, expenses: list[Expense]):
         super().__init__(parent)
-        self.setFixedWidth(470)
+        self.setFixedWidth(500)
+        self.to_cancel: Expense | None = None
         self.body.addWidget(section("Gasto menor"))
         title = QLabel("Sacar dinero de la caja")
         title.setObjectName("h1")
@@ -805,18 +815,80 @@ class ExpenseDialog(StyledDialog):
         self.reason.setPlaceholderText("¿En qué se usó? Ej: bolsas, encomienda")
         self.reason.setMaxLength(80)
         self.body.addWidget(self.reason)
-        self.add_buttons("Registrar gasto", "Cancelar")
+        self.add_buttons("Registrar gasto", "Cerrar")
         self.ok_btn.setEnabled(False)
         self.amount.textChanged.connect(self._update)
         self.reason.textChanged.connect(self._update)
         self.reason.returnPressed.connect(lambda: self.ok_btn.isEnabled() and self.accept())
+
+        if expenses:
+            self.body.addSpacing(10)
+            self.body.addWidget(_separator())
+            active = sum(e.amount for e in expenses if not e.cancelled)
+            head = QHBoxLayout()
+            head.addWidget(section("Gastos de esta caja"))
+            head.addStretch()
+            tot = QLabel(money(active))
+            tot.setStyleSheet("font-size:14px; font-weight:700;")
+            head.addWidget(tot)
+            self.body.addLayout(head)
+            for e in expenses[-8:]:
+                row = QHBoxLayout()
+                row.setSpacing(10)
+                name = QLabel(e.description)
+                name.setMinimumWidth(10)
+                val = QLabel(money(e.amount))
+                if e.cancelled:
+                    name.setStyleSheet(f"color:{MUTED}; text-decoration: line-through; font-size:14px;")
+                    val.setStyleSheet(f"color:{MUTED}; text-decoration: line-through; font-size:14px;")
+                else:
+                    name.setStyleSheet("font-size:14px;")
+                    val.setStyleSheet("font-size:14px; font-weight:600;")
+                row.addWidget(name, 1)
+                row.addWidget(val)
+                if e.cancelled:
+                    tag = QLabel("Anulado")
+                    tag.setFixedWidth(64)
+                    tag.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    tag.setStyleSheet(f"color:{MUTED}; font-size:12px;")
+                    row.addWidget(tag)
+                else:
+                    rm = QPushButton("Quitar")
+                    rm.setObjectName("rest")
+                    rm.setFixedWidth(64)
+                    rm.setCursor(Qt.CursorShape.PointingHandCursor)
+                    rm.setToolTip("Anular este gasto (el dinero vuelve a la caja)")
+                    rm.clicked.connect(lambda _=False, ex=e: self._cancel(ex))
+                    row.addWidget(rm)
+                self.body.addLayout(row)
         self.amount.setFocus()
+
+    def _cancel(self, expense: Expense):
+        self.to_cancel = expense
+        self.done(2)
 
     def _update(self):
         self.ok_btn.setEnabled((self.amount.value() or 0) > 0 and bool(self.reason.text().strip()))
 
     def values(self) -> tuple[float, str]:
         return self.amount.value() or 0.0, self.reason.text().strip()
+
+
+class CancelExpenseDialog(StyledDialog):
+    def __init__(self, parent, expense: Expense):
+        super().__init__(parent)
+        self.setFixedWidth(460)
+        self.body.addWidget(section("Quitar gasto"))
+        title = QLabel(f"¿Anular {money(expense.amount)}?")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        self.body.addLayout(_detail_row("Gasto", expense.description))
+        note = QLabel("El dinero vuelve a contar como efectivo en la caja. En Odoo queda el gasto "
+                      "y su anulación, como rastro.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        self.body.addWidget(note)
+        self.add_buttons("Anular gasto", "Volver", ok_style="danger")
 
 
 class OpenCashDialog(StyledDialog):
@@ -2115,10 +2187,27 @@ class CajaWindow(QWidget):
         session = self.session
         if not session or self.busy:
             return
-        dialog = ExpenseDialog(self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        amount, reason = dialog.values()
+        self.expense_btn.setEnabled(False)
+
+        def reenable():
+            self.expense_btn.setEnabled(self.session is not None)
+
+        def got_list(expenses):
+            reenable()
+            dialog = ExpenseDialog(self, expenses)
+            result = dialog.exec()
+            if result == 2 and dialog.to_cancel:
+                self._cancel_expense(session, dialog.to_cancel)
+            elif result == QDialog.DialogCode.Accepted:
+                self._save_expense(session, *dialog.values())
+
+        def failed(msg):   # sin lista igual se puede registrar
+            log.warning("No se pudo leer la lista de gastos: %s", msg)
+            got_list([])
+
+        self._run(self.service.list_expenses, got_list, session, on_fail=failed)
+
+    def _save_expense(self, session: dict, amount: float, reason: str):
         self.expense_btn.setEnabled(False)
 
         def done(mode):
@@ -2136,6 +2225,21 @@ class CajaWindow(QWidget):
 
         self._run(self.service.record_expense, done, session, amount, reason, self.cashier, EXPENSE_ACCOUNT,
                   on_fail=failed)
+
+    def _cancel_expense(self, session: dict, expense: Expense):
+        if CancelExpenseDialog(self, expense).exec() != QDialog.DialogCode.Accepted:
+            return self._record_expense()
+        self.expense_btn.setEnabled(False)
+
+        def done(_):
+            self.status.setText(f"✓ Gasto anulado: {expense.description} {money(expense.amount)}")
+            self._record_expense()   # vuelve a la lista actualizada
+
+        def failed(msg):
+            self.expense_btn.setEnabled(self.session is not None)
+            NoticeDialog(self, "No se pudo anular el gasto", msg, "error").exec()
+
+        self._run(self.service.cancel_expense, done, session, expense, self.cashier, on_fail=failed)
 
     def _show_summary(self):
         session = self.live_session
