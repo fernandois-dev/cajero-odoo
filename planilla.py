@@ -304,12 +304,12 @@ class SheetClient:
                 raise EntryError(f"Google rechazó la anotación: {exc}") from exc
             raise SheetError(f"Google no respondió bien (error {code}).") from exc
         except auth.RefreshError as exc:
-            raise SheetError("La clave de Google ya no sirve. Carga una nueva en Configuración.") from exc
+            raise SheetError("La credencial de Google ya no sirve. Sube una nueva en Configuración.") from exc
         except (requests.exceptions.RequestException, auth.TransportError, ConnectionError, TimeoutError) as exc:
             self._book = None
             raise SheetError("Sin conexión con Google.") from exc
         except (OSError, ValueError) as exc:
-            raise SheetError(f"No se pudo usar la clave de Google: {exc}") from exc
+            raise SheetError(f"No se pudo usar la credencial de Google: {exc}") from exc
 
     def _no_permission(self) -> str:
         return f"Falta compartir la planilla como Editor con {key_email(self.key_path) or 'la cuenta de Google'}."

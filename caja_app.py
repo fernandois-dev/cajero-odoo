@@ -1177,10 +1177,10 @@ class SettingsDialog(StyledDialog):
         self.body.addWidget(self.sheet)
         self.state, self.open_btn = self._line("Abrir para revisar")
         self.open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(sheet_url(self.sheet_id))))
-        self._heading("2. Clave de la cuenta de Google (archivo .json)")
-        self.key_state, self.key_btn = self._line("Elegir archivo…")
+        self._heading("2. Credencial de Google (archivo .json)")
+        self.key_state, self.key_btn = self._line("Subir credencial…")
         self.key_btn.clicked.connect(self._pick_key)
-        self._heading("3. Comparte la planilla con esa cuenta, como Editor")
+        self._heading("3. La planilla debe estar compartida con esta cuenta, como Editor")
         self.share_state, self.copy_btn = self._line("Copiar correo")
         self.copy_btn.clicked.connect(self._copy_email)
         self.test_state, self.test_btn = self._line("Probar conexión")
@@ -1222,14 +1222,14 @@ class SettingsDialog(StyledDialog):
                   else "Sin planilla: la app no anota en ninguna." if ok
                   else "Eso no parece una planilla de Google.", GREEN if self.sheet_id else MUTED if ok else RED)
         email = key_email(self.key_path)
-        self._say(self.key_state, "✓ Clave cargada" if email else "Falta la clave.", GREEN if email else MUTED)
-        self._say(self.share_state, email or "Primero elige la clave.", INK if email else MUTED)
+        self._say(self.key_state, "✓ Credencial cargada" if email else "Falta la credencial.", GREEN if email else MUTED)
+        self._say(self.share_state, email or "Primero sube la credencial.", INK if email else MUTED)
         self.copy_btn.setVisible(bool(email))
         self.test_btn.setEnabled(bool(email and self.sheet_id))
         self._say(self.test_state, "", MUTED)
 
     def _pick_key(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Clave de la cuenta de Google", "", "Clave (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Credencial de Google", "", "Credencial (*.json)")
         if path:
             self.use_key(Path(path))
 
@@ -1238,7 +1238,7 @@ class SettingsDialog(StyledDialog):
             self.key_path = path
             self._check()
         else:
-            self._say(self.key_state, "Ese archivo no es la clave de una cuenta de servicio.", RED)
+            self._say(self.key_state, "Ese archivo no es la credencial de una cuenta de servicio.", RED)
 
     def _copy_email(self):
         QApplication.clipboard().setText(key_email(self.key_path))
@@ -2742,7 +2742,7 @@ class CajaWindow(QWidget):
                 SHEET_KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(dialog.key_path, SHEET_KEY_PATH)
             except OSError as exc:
-                NoticeDialog(self, "No se pudo guardar la clave", str(exc), "error").exec()
+                NoticeDialog(self, "No se pudo guardar la credencial", str(exc), "error").exec()
                 return
         settings.setValue("planilla_id", dialog.sheet_id)
         if dialog.sheet_id != current:
