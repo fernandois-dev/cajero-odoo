@@ -45,6 +45,7 @@ from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QP
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QFileDialog,
     QCheckBox,
     QDialog,
@@ -82,7 +83,7 @@ from caja_core import (
 )
 from odoo_rpc import OdooRPC
 import actualizador
-from planilla import EntryError, SheetClient, SheetError, key_email, parse_sheet_id, sheet_url
+from planilla import EntryError, SheetClient, SheetError, key_email, parse_sheet_id, sheet_url, side_column
 from recibos import DONE, REVIEW, SOLVED, ReceiptLedger, parse_number
 from caja_version import __version__
 
@@ -566,7 +567,9 @@ class BookNumbers(QWidget):
         grid = QVBoxLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
+        self.ledger = ledger
         self.inputs: dict[str, ReceiptInput] = {}
+        self._proposed = {book: ledger.last(book) for book in ledger.books}
         for book in ledger.books:
             row = QHBoxLayout()
             label = QLabel(book)
@@ -580,6 +583,14 @@ class BookNumbers(QWidget):
             grid.addLayout(row)
             self.inputs[book] = field
 
+    def refresh_numbers(self):
+        """Llegaron folios de la planilla: actualiza los campos que el cajero no ha tocado."""
+        for book, field in self.inputs.items():
+            last = self.ledger.last(book)
+            if last != self._proposed[book] and field.number() == self._proposed[book]:
+                field.setText(str(last))
+            self._proposed[book] = last
+
     def complete(self) -> bool:
         return all(f.number() is not None for f in self.inputs.values())
 
@@ -589,7 +600,7 @@ class BookNumbers(QWidget):
 
 class ConfirmChargeDialog(StyledDialog):
     def __init__(self, parent, order: dict, payments: list[PaymentLine], to_invoice: bool, change: float,
-                 ledger: ReceiptLedger):
+                 ledger: ReceiptLedger, sheet: bool = False):
         super().__init__(parent)
         self.setFixedWidth(510)
         self.body.addWidget(section("Confirmar cobro"))
@@ -655,6 +666,13 @@ class ConfirmChargeDialog(StyledDialog):
         self.pending_row.setContentsMargins(0, 0, 0, 0)
         self.pending_row.setSpacing(6)
         self.body.addWidget(self.pending_box)
+        self.to_sheet = QCheckBox("Anotar en la planilla")
+        self.to_sheet.setChecked(True)
+        self.to_sheet.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.to_sheet.setToolTip("Desmárcala si esta venta la anotas a mano")
+        self.to_sheet.setStyleSheet("font-size:14px;")
+        self.to_sheet.setVisible(sheet)
+        self.body.addWidget(self.to_sheet)
         self.warning = QLabel("")
         self.warning.setWordWrap(True)
         self.warning.setStyleSheet("background:#fffbeb; color:#92400e; border-radius:10px; padding:10px 12px;"
@@ -672,6 +690,7 @@ class ConfirmChargeDialog(StyledDialog):
         self.book = book
         self.receipt_label.setText(f"Recibo {book}" if book else "Elige el talonario")
         number = self.ledger.next(book) if book else None
+        self._proposed = number
         self.receipt.setText("" if number is None else str(number))
         self.receipt.setEnabled(bool(book))
         self.ok_btn.setEnabled(bool(book) or not self.ledger.books)
@@ -679,6 +698,15 @@ class ConfirmChargeDialog(StyledDialog):
         self._show_pending()
         self.receipt.setFocus()
         self.receipt.selectAll()
+
+    def refresh_numbers(self):
+        """Llegaron folios de la planilla: corrige la propuesta si el cajero no la ha cambiado."""
+        if not self.book:
+            return
+        if self.ledger.next(self.book) != self._proposed and self.receipt.number() == self._proposed:
+            self._set_book(self.book)
+        else:
+            self._show_pending()
 
     def _show_pending(self):
         while self.pending_row.count():
@@ -1098,9 +1126,7 @@ def add_book_numbers(body: QVBoxLayout, ledger: ReceiptLedger) -> BookNumbers:
     body.addWidget(label)
     numbers = BookNumbers(ledger)
     body.addWidget(numbers)
-    known = any(ledger.last(b) is not None for b in ledger.books)
-    hint = QLabel("Sugerido: el último registrado en la app. Compáralo con el talonario." if known
-                  else "Míralo en cada talonario. Desde mañana la app lo propone sola.")
+    hint = QLabel("La app propone el último registrado. Compáralo con cada talonario.")
     hint.setObjectName("muted")
     hint.setWordWrap(True)
     hint.setStyleSheet("font-size:12px;")
@@ -2361,7 +2387,9 @@ class CajaWindow(QWidget):
         self.receipts = ReceiptLedger(RECEIPTS_PATH, BOOKS)
         self.receipts.sheet_id = self._active_sheet()
         self.sheet_client: SheetClient | None = None
-        self.sheet_busy = False                 # hay una venta anotándose
+        self.sheet_busy = False                 # se está leyendo o escribiendo
+        self.sheet_due = False                  # falta releer los folios usados
+        self.numbers_view = None                # diálogo abierto que muestra números de recibo
         self.sheet_error = ""
         self.pool = QThreadPool.globalInstance()
         self.session: dict | None = None        # sesión abierta donde se cobra
@@ -2531,9 +2559,9 @@ class CajaWindow(QWidget):
         self.timer.start(REFRESH_SECONDS * 1000)
 
         self.sheet_timer = QTimer(self)
-        self.sheet_timer.timeout.connect(self._sync_sheet)
+        self.sheet_timer.timeout.connect(self._refresh_folios)
         self.sheet_timer.start(60_000)
-        self._sync_sheet()
+        self._refresh_folios()
 
         self.audit.write("login", cajero=cashier, cajero_uid=rpc.uid)
         self._load_session()
@@ -2687,7 +2715,7 @@ class CajaWindow(QWidget):
             self.busy = True
             try:
                 dialog = StartReceiptsDialog(self, self.receipts)
-                if dialog.exec() == QDialog.DialogCode.Accepted:
+                if self._exec_with_numbers(dialog, dialog.numbers) == QDialog.DialogCode.Accepted:
                     self.receipts.start(dialog.numbers.values(), self.cashier, session["id"])
             finally:
                 self.busy = False
@@ -2723,7 +2751,7 @@ class CajaWindow(QWidget):
         self.sheet_client = None
         self.sheet_error = ""
         self.status.setText("✓ Configuración guardada")
-        self._sync_sheet()
+        self._refresh_folios()
 
     # ── Planilla de ventas ───────────────────────────────────────────────
 
@@ -2737,12 +2765,12 @@ class CajaWindow(QWidget):
         """Anota la siguiente venta de la cola. El cobro ya está hecho: aquí nada lo afecta."""
         self._update_sheet_btn()
         queue = self.receipts.queued()
-        if self.sheet_busy or not queue:
+        if self.sheet_busy:
             return
+        if not queue:
+            return self._read_folios()
         entry = queue[0]
-        if not self.sheet_client or self.sheet_client.sheet_id != entry["planilla_id"]:
-            self.sheet_client = SheetClient(SHEET_KEY_PATH, entry["planilla_id"])
-        client = self.sheet_client
+        client = self._client(entry["planilla_id"])
         self.sheet_busy = True
 
         def work():
@@ -2771,6 +2799,58 @@ class CajaWindow(QWidget):
             self._update_sheet_btn()
 
         self._run(work, done, on_fail=failed)
+
+    def _client(self, sheet_id: str) -> SheetClient:
+        if not self.sheet_client or self.sheet_client.sheet_id != sheet_id:
+            self.sheet_client = SheetClient(SHEET_KEY_PATH, sheet_id)
+        return self.sheet_client
+
+    def _refresh_folios(self):
+        """Relee los folios usados apenas se pueda (primero va lo que falta anotar)."""
+        self.sheet_due = True
+        self._sync_sheet()
+
+    def _read_folios(self):
+        """Suma los folios que alguien anotó a mano, para proponer bien el que sigue."""
+        sheet_id = self.receipts.sheet_id
+        if not self.sheet_due or not sheet_id:
+            return
+        self.sheet_due = False
+        self.sheet_busy = True
+        client = self._client(sheet_id)
+
+        def work():
+            try:
+                return client.used_folios(datetime.now().date())
+            except (SheetError, EntryError) as exc:   # sin planilla se sigue con el registro propio
+                log.info("No se pudieron leer los folios de la planilla: %s", exc)
+                return {}
+
+        def done(found):
+            self.sheet_busy = False
+            changed = False
+            for book in self.receipts.books:
+                try:
+                    changed |= self.receipts.add_from_sheet(book, found.get(side_column(book), []))
+                except EntryError:
+                    continue
+            if changed and self.numbers_view:
+                self.numbers_view.refresh_numbers()
+            self._sync_sheet()
+
+        def failed(msg):
+            self.sheet_busy = False
+
+        self._run(work, done, on_fail=failed)
+
+    def _exec_with_numbers(self, dialog: QDialog, view) -> int:
+        """Abre un diálogo con números de recibo y los actualiza si la planilla trae otros."""
+        self.numbers_view = view
+        self._refresh_folios()
+        try:
+            return dialog.exec()
+        finally:
+            self.numbers_view = None
 
     def _update_sheet_btn(self):
         queued, review = len(self.receipts.queued()), len(self.receipts.to_review())
@@ -2897,7 +2977,7 @@ class CajaWindow(QWidget):
 
         def got_suggested(suggested):
             dialog = OpenCashDialog(self, suggested, self.receipts)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
+            if self._exec_with_numbers(dialog, dialog.numbers) != QDialog.DialogCode.Accepted:
                 self.busy = False
                 return
             numbers = dialog.numbers.values()
@@ -3068,10 +3148,11 @@ class CajaWindow(QWidget):
             self.panel.error.setText("; ".join(summary.errors) or "El pago no cubre el total.")
             return
         change = summary.change
-        dialog = ConfirmChargeDialog(self, order, payments, to_invoice, change, self.receipts)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        dialog = ConfirmChargeDialog(self, order, payments, to_invoice, change, self.receipts,
+                                     sheet=bool(self.receipts.sheet_id))
+        if self._exec_with_numbers(dialog, dialog) != QDialog.DialogCode.Accepted:
             return
-        book, number = dialog.book, dialog.receipt.number()
+        book, number, to_sheet = dialog.book, dialog.receipt.number(), dialog.to_sheet.isChecked()
 
         self.busy = True
         self.panel.set_busy(True)
@@ -3079,7 +3160,7 @@ class CajaWindow(QWidget):
         def done(created):
             keys = {m.id: key for key, m in self.panel.methods.items() if m}
             self.receipts.record_sale(
-                book, number, self.cashier, pedido=order["name"], pos_order_id=created.get("id"),
+                book, number, self.cashier, to_sheet, pedido=order["name"], pos_order_id=created.get("id"),
                 total=order["amount_total"], documento="factura" if to_invoice else "boleta",
                 pagos=[{"medio": p.method_name, "clave": keys.get(p.method_id, ""), "monto": p.amount}
                        for p in net_payments(order["amount_total"], payments)])

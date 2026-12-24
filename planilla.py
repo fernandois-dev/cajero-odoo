@@ -178,6 +178,37 @@ class SheetClient:
         """Anota una venta o un recibo nulo. Se puede repetir sin duplicar si tiene folio."""
         return self._guard(lambda: self._write(entry))
 
+    def used_folios(self, today: date) -> dict[int, list[int]]:
+        """
+        Folios que ya tienen monto (los nulos llevan 0) en la pestaña de hoy y en la del día
+        anterior con ventas, por lado (0 = Ferretería, 7 = Frenos). Los folios escritos de
+        antemano, sin monto, no cuentan. Solo lee: no crea la pestaña de hoy.
+        """
+        return self._guard(lambda: self._used_folios(today))
+
+    def _used_folios(self, today: date) -> dict[int, list[int]]:
+        from gspread.utils import ValueRenderOption
+
+        days = {}
+        for tab in self._open().worksheets():
+            try:
+                day = datetime.strptime(tab.title, "%d-%m-%y").date()
+            except ValueError:
+                continue
+            if day <= today:
+                days[day] = tab
+        found: dict[int, list[int]] = {side: [] for side in SIDES.values()}
+        for day in sorted(days, reverse=True)[:2]:
+            cells = days[day].get(f"A{HEADER_ROW}:M{LAST_ROW}", value_render_option=ValueRenderOption.unformatted)
+            self._check_headers(cells[:1])
+            for row in cells[1:]:
+                row = list(row) + [""] * 13
+                for side, folios in found.items():
+                    folio = _number(row[side])
+                    if folio is not None and row[side + 1] not in ("", None):
+                        folios.append(folio)
+        return found
+
     def _write(self, entry: dict) -> str:
         from gspread.utils import ValueRenderOption, rowcol_to_a1
 

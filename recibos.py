@@ -35,6 +35,7 @@ KEEP_PENDING = 200
 START = "inicio"     # el cajero indicó cuál es el último número usado
 SALE = "venta"       # recibo usado en un cobro
 VOID = "nulo"        # recibo anulado o inutilizado
+MANUAL = "a_mano"    # folio que apareció en la planilla sin pasar por la app
 SHEET = "planilla"   # resultado de anotar una venta o un nulo en la planilla
 
 # Resultados de SHEET
@@ -47,6 +48,17 @@ def parse_number(text) -> int | None:
     """Número de recibo escrito por el cajero ("198.150" → 198150); None si no hay."""
     digits = "".join(ch for ch in str(text or "") if ch.isdecimal())
     return int(digits) if digits else None
+
+
+def reliable_top(numbers: list[int]) -> int | None:
+    """
+    El folio más alto que se puede creer: con otro cerca por debajo. Uno suelto muy
+    arriba es un error de tipeo o un recibo del otro talonario.
+    """
+    numbers = sorted(set(numbers))
+    while len(numbers) > 1 and numbers[-1] - numbers[-2] > MAX_GAP:
+        numbers.pop()
+    return numbers[-1] if numbers else None
 
 
 @dataclass
@@ -140,9 +152,25 @@ class ReceiptLedger:
             self._write({"evento": START, "talonario": book, "folio": number,
                          "cajero": cashier, "sesion_id": session_id})
 
-    def record_sale(self, book: str, number: int | None, cashier: str, **data) -> None:
+    def add_from_sheet(self, book: str, numbers: list[int]) -> bool:
+        """
+        Suma los folios que ya tienen monto en la planilla. Los que la app no conocía los
+        anotó alguien a mano: cuentan como usados. Devuelve True si había alguno nuevo.
+        """
+        top = reliable_top([n for n in numbers if self.owner(book, n) == book])
+        changed = False
+        for number in sorted(set(numbers)):
+            owner = self.owner(book, number)
+            if number in self._book(owner).used or (owner == book and top is not None and number > top):
+                continue
+            self._write({"evento": MANUAL, "talonario": book, "folio": number})
+            changed = True
+        return changed
+
+    def record_sale(self, book: str, number: int | None, cashier: str, to_sheet: bool = True, **data) -> None:
+        """`to_sheet=False`: el cajero la anota a mano; el folio igual queda como usado."""
         self._write({"evento": SALE, "talonario": book, "folio": number, "cajero": cashier,
-                     "id": uuid.uuid4().hex, "planilla_id": self.sheet_id, **data})
+                     "id": uuid.uuid4().hex, "planilla_id": self.sheet_id if to_sheet else "", **data})
 
     def void(self, book: str, number: int, cashier: str) -> None:
         if number in self._book(self.owner(book, number)).used:
@@ -198,8 +226,11 @@ class ReceiptLedger:
             return
         state = self._book(self.owner(record["talonario"], number))
         day = str(record.get("ts", ""))[:10]
-        what = "nulo" if record["evento"] == VOID else str(record.get("pedido") or "venta")
-        state.used[number] = f"{what} del {day[8:10]}/{day[5:7]}"
+        if record["evento"] == MANUAL:
+            state.used[number] = "está anotado en la planilla"
+        else:
+            what = "nulo" if record["evento"] == VOID else str(record.get("pedido") or "venta")
+            state.used[number] = f"{what} del {day[8:10]}/{day[5:7]}"
         state.pending.discard(number)
         # Un número anterior al más alto (cliente que pagó después) no mueve el correlativo.
         if state.last is None:

@@ -1,6 +1,6 @@
 import pytest
 
-from recibos import DONE, REVIEW, SOLVED, ReceiptLedger, parse_number
+from recibos import DONE, REVIEW, SOLVED, ReceiptLedger, parse_number, reliable_top
 
 FER, FRE = "Ferretería", "Frenos"
 
@@ -138,3 +138,41 @@ def test_damaged_line_is_ignored(ledger):
     with ledger.path.open("a", encoding="utf-8") as fh:
         fh.write('{"evento": "ven\n')
     assert reopen(ledger).last(FER) == 100
+
+
+def test_ten_sales_by_hand_then_automatic(ledger):
+    ledger.sheet_id = "hoja-1"
+    ledger.record_sale(FER, 101, "ana", to_sheet=False, pedido="S1")   # a mano, pero cobrada en la app
+    assert ledger.queued() == [] and ledger.next(FER) == 102
+    assert ledger.add_from_sheet(FER, [101, 102, 103, 105, 106, 107, 108, 109, 110])
+    assert ledger.next(FER) == 111 and ledger.pending(FER) == [104]
+    assert "planilla" in ledger.warning(FER, 105)
+    assert not ledger.add_from_sheet(FER, [101, 102, 103])             # nada nuevo
+    assert reopen(ledger).next(FER) == 111
+
+
+def test_own_record_wins_when_the_sheet_is_behind(ledger):
+    ledger.record_sale(FER, 108, "ana", to_sheet=False, pedido="S1")
+    ledger.add_from_sheet(FER, [101, 102])
+    assert ledger.next(FER) == 109 and ledger.pending(FER) == [103, 104, 105, 106, 107]
+
+
+def test_typo_in_the_sheet_does_not_move_the_sequence(ledger):
+    ledger.add_from_sheet(FER, [101, 102, 1030])
+    assert ledger.next(FER) == 103
+    assert reliable_top([]) is None and reliable_top([7]) == 7
+
+
+def test_first_use_and_long_absence_learn_from_the_sheet(tmp_path):
+    led = ReceiptLedger(tmp_path / "x.jsonl", [FER, FRE])
+    led.add_from_sheet(FER, [198214, 198215, 197330])
+    led.add_from_sheet(FRE, [197331, 197332])
+    assert led.next(FER) == 198216 and led.next(FRE) == 197333
+    led.add_from_sheet(FER, [198900, 198901])
+    assert led.next(FER) == 198902
+
+
+def test_receipt_of_the_other_pad_in_the_sheet(ledger):
+    ledger.start({FER: 198214, FRE: 197330}, "ana")
+    ledger.add_from_sheet(FER, [198215, 197331])
+    assert ledger.next(FER) == 198216 and ledger.next(FRE) == 197332

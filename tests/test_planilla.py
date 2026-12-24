@@ -1,3 +1,4 @@
+from datetime import date
 from urllib.parse import unquote, urlparse
 
 import gspread
@@ -200,3 +201,15 @@ def test_key_email(tmp_path):
     assert key_email(key) == "caja@p.iam"
     key.write_text('{"installed": {}}')
     assert key_email(key) == "" and key_email(tmp_path / "no.json") == ""
+
+
+def test_reads_used_folios_of_today_and_the_previous_day(google):
+    day = [list(r) for r in BLANK]
+    google.tabs["23-12-26"] = day + [["100", 5000, "", "", 5000, "B", "", "50", 0], ["101"], ["", 300]]
+    google.tabs["22-12-26"] = day + [["99", 100]]
+    google.tabs["21-12-26"] = day + [["98", 100]]
+    google.ids.update({"22-12-26": 22, "21-12-26": 21})
+    sheet = SheetClient("clave.json", ID)
+    assert sheet.used_folios(date(2026, 12, 24)) == {0: [100, 99], 7: [50]}
+    assert "24-12-26" not in google.tabs
+    assert sheet.used_folios(date(2026, 12, 22)) == {0: [99, 98], 7: []}

@@ -54,7 +54,9 @@ pestaña del día de la planilla de Google, en la fila de su folio. Si falta la
 pestaña, la crea desde "Plantilla". Primero se cobra en Odoo y después se anota,
 en segundo plano: sin internet la venta queda en cola y se reintenta. Nunca pisa
 una fila con otros datos; esas ventas quedan para anotar a mano (aviso abajo a la
-izquierda). Se conecta en **Configuración**: enlace de la planilla y clave `.json`
+izquierda). En cada cobro se puede desmarcar "Anotar en la planilla" para anotarla
+a mano. La app también lee los folios con monto de la planilla (hoy y el día
+anterior): los anotados a mano cuentan como usados al proponer el que sigue. Se conecta en **Configuración**: enlace de la planilla y clave `.json`
 de una cuenta de servicio de Google con la que se comparte la planilla como
 Editor. La clave queda en `%LOCALAPPDATA%\CajeroOdoo\google_planilla.json`.
 
