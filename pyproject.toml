@@ -8,6 +8,7 @@ dependencies = [
     "requests>=2.31",
     "python-dotenv>=1.0",
     "keyring>=25.0",
+    "gspread>=6.1",
 ]
 
 [dependency-groups]

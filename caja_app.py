@@ -29,6 +29,7 @@ import logging
 import logging.handlers
 import math
 import os
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,11 +40,13 @@ try:
     import keyring
 except ImportError:  # la app funciona igual, solo no recuerda la sesión
     keyring = None
-from PyQt6.QtCore import QLocale, QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PyQt6.QtCore import QLocale, QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
+    QFileDialog,
     QCheckBox,
     QDialog,
     QFrame,
@@ -68,6 +71,7 @@ from caja_core import (
     ClosingSummary,
     Expense,
     needs_opening_cash,
+    net_payments,
     parse_expenses,
     PaymentLine,
     PaymentMethod,
@@ -79,6 +83,8 @@ from caja_core import (
 )
 from odoo_rpc import OdooRPC
 import actualizador
+from planilla import EntryError, SheetClient, SheetError, key_email, parse_sheet_id, sheet_url, side_column
+from recibos import DONE, REVIEW, SOLVED, ReceiptLedger, parse_number
 from caja_version import __version__
 
 # ── Rutas ────────────────────────────────────────────────────────────────────
@@ -102,6 +108,9 @@ ORIGINS = parse_origin_mapping(os.getenv("CAJA_ORIGENES", "CAJA-01=Ferretería,C
 POS_CONFIG = os.getenv("CAJA_POS_CONFIG", "")
 EXPENSE_ACCOUNT = os.getenv("CAJA_CUENTA_GASTOS", "410165").strip()   # Papelería-Aseo-Gastos Diversos; vacío = cuenta transitoria
 AUDIT_PATH = os.getenv("CAJA_LOG") or str(DATA_DIR / "caja_auditoria.jsonl" if FROZEN else "caja_auditoria.jsonl")
+RECEIPTS_PATH = DATA_DIR / "caja_recibos.jsonl" if FROZEN else Path("caja_recibos.jsonl")
+SHEET_KEY_PATH = DATA_DIR / "google_planilla.json"   # clave de la cuenta de servicio
+BOOKS = list(dict.fromkeys(ORIGINS.values()))   # un talonario de recibos por punto de venta
 REFRESH_SECONDS = int(os.getenv("CAJA_REFRESCO_SEG", "15"))
 METHOD_NAMES = {
     "efectivo": os.getenv("CAJA_METODO_EFECTIVO", ""),
@@ -503,10 +512,97 @@ def _detail_row(label: str, value: str, value_style: str = "") -> QHBoxLayout:
     return row
 
 
+class ReceiptInput(QLineEdit):
+    """Número de recibo del talonario (solo dígitos)."""
+
+    def __init__(self, number: int | None = None):
+        super().__init__("" if number is None else str(number))
+        self.setPlaceholderText("N° de recibo")
+        self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.setMaxLength(12)
+        self.textEdited.connect(self._digits)
+
+    def _digits(self, text: str):
+        number = parse_number(text)
+        self.setText("" if number is None else str(number))
+
+    def number(self) -> int | None:
+        return parse_number(self.text())
+
+
+class BookPicker(QFrame):
+    """Botones para elegir el talonario."""
+    changed = pyqtSignal(str)
+
+    def __init__(self, books: list[str], current: str = ""):
+        super().__init__()
+        self.setObjectName("segwrap")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 4, 4, 4)
+        row.setSpacing(4)
+        self.group = QButtonGroup(self)
+        self.book = current
+        for book in books:
+            b = QPushButton(book)
+            b.setObjectName("seg")
+            b.setCheckable(True)
+            b.setChecked(book == current)
+            b.setAutoDefault(False)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, val=book: self._pick(val))
+            self.group.addButton(b)
+            row.addWidget(b)
+
+    def _pick(self, book: str):
+        self.book = book
+        self.changed.emit(book)
+
+
+class BookNumbers(QWidget):
+    """Un campo por talonario con el último número usado."""
+    changed = pyqtSignal()
+
+    def __init__(self, ledger: ReceiptLedger):
+        super().__init__()
+        grid = QVBoxLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(8)
+        self.ledger = ledger
+        self.inputs: dict[str, ReceiptInput] = {}
+        self._proposed = {book: ledger.last(book) for book in ledger.books}
+        for book in ledger.books:
+            row = QHBoxLayout()
+            label = QLabel(book)
+            label.setStyleSheet("font-size:15px; font-weight:600;")
+            field = ReceiptInput(ledger.last(book))
+            field.setObjectName("small")
+            field.setFixedWidth(170)
+            field.textChanged.connect(lambda _: self.changed.emit())
+            row.addWidget(label, 1)
+            row.addWidget(field)
+            grid.addLayout(row)
+            self.inputs[book] = field
+
+    def refresh_numbers(self):
+        """Llegaron folios de la planilla: actualiza los campos que el cajero no ha tocado."""
+        for book, field in self.inputs.items():
+            last = self.ledger.last(book)
+            if last != self._proposed[book] and field.number() == self._proposed[book]:
+                field.setText(str(last))
+            self._proposed[book] = last
+
+    def complete(self) -> bool:
+        return all(f.number() is not None for f in self.inputs.values())
+
+    def values(self) -> dict[str, int]:
+        return {book: f.number() for book, f in self.inputs.items() if f.number() is not None}
+
+
 class ConfirmChargeDialog(StyledDialog):
-    def __init__(self, parent, order: dict, payments: list[PaymentLine], to_invoice: bool, change: float):
+    def __init__(self, parent, order: dict, payments: list[PaymentLine], to_invoice: bool, change: float,
+                 ledger: ReceiptLedger, sheet: bool = False):
         super().__init__(parent)
-        self.setFixedWidth(460)
+        self.setFixedWidth(510)
         self.body.addWidget(section("Confirmar cobro"))
         total = QLabel(money(order["amount_total"]))
         total.setObjectName("total")
@@ -544,7 +640,125 @@ class ConfirmChargeDialog(StyledDialog):
             bl.addWidget(val)
             self.body.addSpacing(4)
             self.body.addWidget(box)
-        self.add_buttons(f"Cobrar {money(order['amount_total'])}", "Cancelar")
+        # Recibo del talonario: se propone el que toca y el cajero lo compara con el papel.
+        self.ledger = ledger
+        self._warned: tuple | None = None
+        origin = order.get("origin") or ""
+        self.book = origin if origin in ledger.books else ""
+        self.body.addSpacing(4)
+        self.body.addWidget(_separator())
+        if ledger.books and not self.book:   # pedido sin punto de venta conocido: elegir el talonario
+            picker = BookPicker(ledger.books)
+            picker.changed.connect(self._set_book)
+            self.body.addWidget(picker)
+        row = QHBoxLayout()
+        self.receipt_label = QLabel("")
+        self.receipt_label.setStyleSheet("font-size:15px; font-weight:700;")
+        self.receipt = ReceiptInput()
+        self.receipt.setFixedWidth(150)
+        self.receipt.textChanged.connect(lambda _: self._reset_warning())
+        row.addWidget(self.receipt_label, 1)
+        row.addWidget(self.receipt)
+        self.body.addLayout(row)
+        # Los que quedaron atrás porque otro cliente pagó antes: se eligen con un clic.
+        self.pending_box = QWidget()
+        self.pending_row = QHBoxLayout(self.pending_box)
+        self.pending_row.setContentsMargins(0, 0, 0, 0)
+        self.pending_row.setSpacing(6)
+        self.body.addWidget(self.pending_box)
+        self.to_sheet = QCheckBox("Anotar en la planilla")
+        self.to_sheet.setChecked(True)
+        self.to_sheet.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.to_sheet.setToolTip("Desmárcala si esta venta la anotas a mano")
+        self.to_sheet.setStyleSheet("font-size:14px;")
+        self.to_sheet.setVisible(sheet)
+        self.body.addWidget(self.to_sheet)
+        self.warning = QLabel("")
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("background:#fffbeb; color:#92400e; border-radius:10px; padding:10px 12px;"
+                                   "font-size:13px; font-weight:600;")
+        self.warning.setVisible(False)
+        self.body.addWidget(self.warning)
+        if not ledger.books:   # sin puntos de venta configurados no hay talonarios que seguir
+            self.receipt_label.setVisible(False)
+            self.receipt.setVisible(False)
+        self._pay_text = f"Cobrar {money(order['amount_total'])}"
+        self.add_buttons(self._pay_text, "Cancelar")
+        self._set_book(self.book)
+
+    def _set_book(self, book: str):
+        self.book = book
+        self.receipt_label.setText(f"Recibo {book}" if book else "Elige el talonario")
+        number = self.ledger.next(book) if book else None
+        self._proposed = number
+        self.receipt.setText("" if number is None else str(number))
+        self.receipt.setEnabled(bool(book))
+        self.ok_btn.setEnabled(bool(book) or not self.ledger.books)
+        self._reset_warning()
+        self._show_pending()
+        self.receipt.setFocus()
+        self.receipt.selectAll()
+
+    def refresh_numbers(self):
+        """Llegaron folios de la planilla: corrige la propuesta si el cajero no la ha cambiado."""
+        if not self.book:
+            return
+        if self.ledger.next(self.book) != self._proposed and self.receipt.number() == self._proposed:
+            self._set_book(self.book)
+        else:
+            self._show_pending()
+
+    def _show_pending(self):
+        while self.pending_row.count():
+            widget = self.pending_row.takeAt(0).widget()
+            if widget:
+                widget.deleteLater()
+        pending = self.ledger.pending(self.book) if self.book else []
+        self.pending_box.setVisible(bool(pending))
+        if not pending:
+            return
+        hidden = len(pending) - 3
+        label = QLabel("Pendientes" + (f" (y {hidden} más)" if hidden > 0 else ""))
+        label.setObjectName("muted")
+        self.pending_row.addWidget(label)
+        self.pending_row.addStretch()
+        for number in pending[-3:]:
+            btn = QPushButton(str(number))
+            btn.setObjectName("rest")
+            btn.setAutoDefault(False)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, n=number: self._use(n))
+            self.pending_row.addWidget(btn)
+
+    def _use(self, number: int):
+        self.receipt.setText(str(number))
+        self.receipt.setFocus()
+
+    def _reset_warning(self):
+        self._warned = None
+        self.warning.setVisible(False)
+        if hasattr(self, "ok_btn"):
+            self.ok_btn.setText(self._pay_text)
+
+    def accept(self):
+        """Si el número parece un error, avisa una vez; el segundo Enter cobra igual."""
+        if not self.ledger.books:
+            return super().accept()
+        if not self.book:
+            return
+        key = (self.book, self.receipt.number())
+        text = self.ledger.warning(*key)
+        if text and self._warned != key:
+            self._warned = key
+            self.warning.setText(f"⚠  {text} Corrígelo, o confirma si el papel dice eso.")
+            self.warning.setVisible(True)
+            self.ok_btn.setText("Cobrar igual")
+            self.setMinimumHeight(self.sizeHint().height())
+            # Que un doble Enter no se salte el aviso.
+            self.ok_btn.setEnabled(False)
+            QTimer.singleShot(700, lambda: self.ok_btn.setEnabled(True))
+            return
+        super().accept()
 
 
 class CancelOrderDialog(StyledDialog):
@@ -600,7 +814,8 @@ def _separator() -> QFrame:
 class CloseCashDialog(StyledDialog):
     """Cierre de caja con arqueo: muestra lo esperado y pide el efectivo contado."""
 
-    def __init__(self, parent, session: dict, summary: ClosingSummary, pending: bool):
+    def __init__(self, parent, session: dict, summary: ClosingSummary, pending: bool,
+                 receipts: dict[str, list[int]] | None = None, not_in_sheet: int = 0):
         super().__init__(parent)
         self.setFixedWidth(540)
         self.summary = summary
@@ -658,6 +873,17 @@ class CloseCashDialog(StyledDialog):
         self.notes.setObjectName("small")
         self.notes.setPlaceholderText("Nota (opcional)")
         self.body.addWidget(self.notes)
+        lines = [f"{book}: {short_list(numbers)}" for book, numbers in (receipts or {}).items() if numbers]
+        if lines:
+            lines.insert(0, "Recibos sin cobrar ni anular")
+        if not_in_sheet:
+            lines.append(f"Planilla: falta anotar {not_in_sheet}")
+        if lines:
+            missing = QLabel("\n".join(lines))
+            missing.setWordWrap(True)
+            missing.setStyleSheet("background:#fffbeb; color:#92400e; border-radius:10px; padding:8px 12px;"
+                                  "font-size:13px; font-weight:600;")
+            self.body.addWidget(missing)
         foot = QLabel("Al cerrar, Odoo contabiliza las ventas y pagos. No se puede deshacer.")
         foot.setObjectName("muted")
         foot.setWordWrap(True)
@@ -891,12 +1117,294 @@ class CancelExpenseDialog(StyledDialog):
         self.add_buttons("Anular gasto", "Volver", ok_style="danger")
 
 
+def add_book_numbers(body: QVBoxLayout, ledger: ReceiptLedger) -> BookNumbers:
+    """Título, campos y ayuda para confirmar el último recibo de cada talonario."""
+    if not ledger.books:
+        return BookNumbers(ledger)
+    label = QLabel("Último recibo usado")
+    label.setStyleSheet("font-size:15px; font-weight:700;")
+    body.addWidget(label)
+    numbers = BookNumbers(ledger)
+    body.addWidget(numbers)
+    hint = QLabel("La app propone el último registrado. Compáralo con cada talonario.")
+    hint.setObjectName("muted")
+    hint.setWordWrap(True)
+    hint.setStyleSheet("font-size:12px;")
+    body.addWidget(hint)
+    return numbers
+
+
+class StartReceiptsDialog(StyledDialog):
+    """La caja ya estaba abierta y falta confirmar por dónde van los talonarios."""
+
+    def __init__(self, parent, ledger: ReceiptLedger):
+        super().__init__(parent)
+        self.setFixedWidth(480)
+        self.body.addWidget(section("Talonarios"))
+        title = QLabel("¿Por dónde van los recibos?")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        self.body.addSpacing(4)
+        self.numbers = add_book_numbers(self.body, ledger)
+        self.add_buttons("Confirmar", "Ahora no")
+        self.numbers.changed.connect(lambda: self.ok_btn.setEnabled(self.numbers.complete()))
+        self.ok_btn.setEnabled(self.numbers.complete())
+
+
+def short_list(numbers: list[int], limit: int = 8) -> str:
+    extra = len(numbers) - limit
+    return ", ".join(map(str, numbers[:limit])) + (f" y {extra} más" if extra > 0 else "")
+
+
+class SettingsDialog(StyledDialog):
+    """Configuración de la caja: la planilla de ventas diarias y la clave para escribir en ella."""
+
+    def __init__(self, parent, sheet_id: str = "", key_path: Path = SHEET_KEY_PATH):
+        super().__init__(parent)
+        self.setFixedWidth(580)
+        self.sheet_id = sheet_id
+        self.key_path = key_path          # clave en uso, o la recién elegida
+        self.body.addWidget(section("Configuración"))
+        title = QLabel("Planilla de ventas")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        self._heading("1. Enlace o código de la planilla")
+        self.sheet = QLineEdit(sheet_id)
+        self.sheet.setObjectName("small")
+        self.sheet.setPlaceholderText("https://docs.google.com/spreadsheets/d/…")
+        self.sheet.setCursorPosition(0)
+        self.sheet.textChanged.connect(self._check)
+        self.body.addWidget(self.sheet)
+        self.state, self.open_btn = self._line("Abrir para revisar")
+        self.open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(sheet_url(self.sheet_id))))
+        self._heading("2. Credencial de Google (archivo .json)")
+        self.key_state, self.key_btn = self._line("Subir credencial…")
+        self.key_btn.clicked.connect(self._pick_key)
+        self._heading("3. Planilla compartida como Editor con")
+        self.share_state, self.copy_btn = self._line("Copiar correo")
+        self.copy_btn.clicked.connect(self._copy_email)
+        self.test_state, self.test_btn = self._line("Probar conexión")
+        self.test_btn.clicked.connect(self._test)
+        self.add_buttons("Guardar", "Cancelar")
+        self._check()
+        self.sheet.setFocus()
+
+    def _heading(self, text: str):
+        label = QLabel(text)
+        label.setStyleSheet("font-size:14px; font-weight:700; padding-top:6px;")
+        self.body.addWidget(label)
+
+    def _line(self, button: str) -> tuple[QLabel, QPushButton]:
+        row = QHBoxLayout()
+        label = QLabel("")
+        label.setWordWrap(True)
+        btn = QPushButton(button)
+        btn.setObjectName("toggle")
+        btn.setAutoDefault(False)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        row.addWidget(label, 1)
+        row.addWidget(btn)
+        self.body.addLayout(row)
+        return label, btn
+
+    @staticmethod
+    def _say(label: QLabel, text: str, color: str):
+        label.setText(text)
+        label.setStyleSheet(f"font-size:13px; font-weight:600; color:{color};")
+
+    def _check(self):
+        text = self.sheet.text().strip()
+        self.sheet_id = parse_sheet_id(text) or ""
+        ok = bool(self.sheet_id) or not text   # vacío = no anotar en ninguna planilla
+        self.ok_btn.setEnabled(ok)
+        self.open_btn.setVisible(bool(self.sheet_id))
+        self._say(self.state, "✓ Código reconocido" if self.sheet_id
+                  else "Sin planilla: la app no anota en ninguna." if ok
+                  else "Eso no parece una planilla de Google.", GREEN if self.sheet_id else MUTED if ok else RED)
+        email = key_email(self.key_path)
+        self._say(self.key_state, "✓ Credencial cargada" if email else "Falta la credencial.", GREEN if email else MUTED)
+        self._say(self.share_state, email or "Primero sube la credencial.", INK if email else MUTED)
+        self.copy_btn.setVisible(bool(email))
+        self.test_btn.setEnabled(bool(email and self.sheet_id))
+        self._say(self.test_state, "", MUTED)
+
+    def _pick_key(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Credencial de Google", "", "Credencial (*.json)")
+        if path:
+            self.use_key(Path(path))
+
+    def use_key(self, path: Path):
+        if key_email(path):
+            self.key_path = path
+            self._check()
+        else:
+            self._say(self.key_state, "Ese archivo no es la credencial de una cuenta de servicio.", RED)
+
+    def _copy_email(self):
+        QApplication.clipboard().setText(key_email(self.key_path))
+        self.copy_btn.setText("Copiado ✓")
+
+    def _test(self):
+        self.test_btn.setEnabled(False)
+        self._say(self.test_state, "Probando…", MUTED)
+        task = Task(SheetClient(self.key_path, self.sheet_id).check)
+        task.signals.done.connect(lambda name: self._tested(f"✓ Conectada: {name}", GREEN))
+        task.signals.failed.connect(lambda msg: self._tested(msg, RED))
+        self._task = task
+        QThreadPool.globalInstance().start(task)
+
+    def _tested(self, text: str, color: str):
+        self.test_btn.setEnabled(True)
+        self._say(self.test_state, text, color)
+
+
+def entry_text(entry: dict) -> str:
+    folio = f"Recibo {entry['folio']}" if entry.get("folio") else "Sin recibo"
+    if entry["evento"] == "nulo":
+        return f"{folio} (nulo)  ·  {entry['talonario']}"
+    pays = " + ".join(f"{p['medio']} {money(p['monto'])}" for p in entry["pagos"])
+    return f"{folio}  ·  {entry['talonario']}  ·  {pays}  ·  {entry['documento']}"
+
+
+class SheetStatusDialog(StyledDialog):
+    """Lo que falta anotar en la planilla y lo que tiene que revisar una persona."""
+
+    def __init__(self, parent, ledger: ReceiptLedger, error: str = ""):
+        super().__init__(parent)
+        self.setFixedWidth(600)
+        self.ledger = ledger
+        self.body.addWidget(section("Planilla"))
+        queued, review = ledger.queued(), ledger.to_review()
+        title = QLabel("Todo anotado" if not queued and not review else "Ventas en la planilla")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        if queued:
+            n = len(queued)
+            text = QLabel(f"{n} venta{'s' if n != 1 else ''} por anotar. La app lo reintenta sola cada minuto."
+                          + (f"\n{error}" if error else ""))
+            text.setWordWrap(True)
+            text.setStyleSheet("font-size:14px;")
+            self.body.addWidget(text)
+        if review:
+            self.body.addSpacing(4)
+            self.body.addWidget(section("Anótalas a mano"))
+            for entry, why in review[:5]:
+                self._review_row(entry, why)
+            if len(review) > 5:
+                more = QLabel(f"… y {len(review) - 5} más")
+                more.setObjectName("muted")
+                self.body.addWidget(more)
+        self.add_buttons("Listo")
+
+    def _review_row(self, entry: dict, why: str):
+        row = QHBoxLayout()
+        text = QLabel(f"<b>{entry_text(entry)}</b><br><span style='color:#92400e'>{why}</span>")
+        text.setWordWrap(True)
+        text.setStyleSheet("font-size:13px;")
+        btn = QPushButton("Ya está")
+        btn.setObjectName("headbtn")
+        btn.setAutoDefault(False)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        def solved():
+            self.ledger.sheet_result(entry["id"], SOLVED)
+            btn.setText("✓")
+            btn.setEnabled(False)
+
+        btn.clicked.connect(solved)
+        row.addWidget(text, 1)
+        row.addWidget(btn)
+        self.body.addLayout(row)
+
+
+class ReceiptsDialog(StyledDialog):
+    """Estado de los talonarios: marcar un recibo nulo o corregir el último número."""
+
+    def __init__(self, parent, ledger: ReceiptLedger, cashier: str, book: str = ""):
+        super().__init__(parent)
+        self.setFixedWidth(560)
+        self.ledger, self.cashier = ledger, cashier
+        self.body.addWidget(section("Recibos"))
+        title = QLabel("Talonarios")
+        title.setObjectName("h1")
+        self.body.addWidget(title)
+        self.picker = BookPicker(ledger.books, book or ledger.books[0])
+        self.picker.changed.connect(lambda _: self._load())
+        self.body.addWidget(self.picker)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet("font-size:14px;")
+        self.body.addWidget(self.info)
+        self.body.addSpacing(4)
+        self.void_input, self.void_btn = self._action("Recibo nulo", "Marcar nulo", self._void)
+        self.fix_input, self.fix_btn = self._action("Último usado", "Corregir", self._fix)
+        self.message = QLabel("")
+        self.message.setWordWrap(True)
+        self.message.setStyleSheet("font-size:13px; font-weight:600;")
+        self.body.addWidget(self.message)
+        self.add_buttons("Listo")
+        # Enter en un campo no debe cerrar la ventana: ejecuta la acción de su fila.
+        self.ok_btn.setDefault(False)
+        self.ok_btn.setAutoDefault(False)
+        self._load()
+        self.void_input.setFocus()
+
+    def _action(self, label: str, button: str, slot) -> tuple[ReceiptInput, QPushButton]:
+        row = QHBoxLayout()
+        text = QLabel(label)
+        text.setStyleSheet("font-size:14px; font-weight:600;")
+        field = ReceiptInput()
+        field.setObjectName("small")
+        field.setFixedWidth(150)
+        field.returnPressed.connect(slot)
+        btn = QPushButton(button)
+        btn.setObjectName("headbtn")
+        btn.setFixedSize(120, 42)
+        btn.setAutoDefault(False)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(slot)
+        row.addWidget(text, 1)
+        row.addWidget(field)
+        row.addWidget(btn)
+        self.body.addLayout(row)
+        return field, btn
+
+    def _load(self, message: str = "", error: bool = False):
+        book = self.picker.book
+        last, pending = self.ledger.last(book), self.ledger.pending(book)
+        text = "Todavía no hay recibos registrados." if last is None else f"Último usado: <b>{last}</b>  ·  sigue el <b>{last + 1}</b>"
+        if pending:
+            text += f"<br><span style='color:#92400e'>Pendientes: {short_list(pending)}</span>"
+        self.info.setText(text)
+        self.void_input.setText(str(pending[0]) if pending else "" if last is None else str(last + 1))
+        self.fix_input.setText("" if last is None else str(last))
+        self.message.setText(message)
+        self.message.setStyleSheet(f"font-size:13px; font-weight:600; color:{RED if error else GREEN};")
+
+    def _void(self):
+        number, book = self.void_input.number(), self.picker.book
+        if number is None:
+            return
+        try:
+            self.ledger.void(book, number, self.cashier)
+        except ValueError as exc:
+            return self._load(str(exc), error=True)
+        self._load(f"Recibo {number} de {book} marcado como nulo.")
+
+    def _fix(self):
+        number, book = self.fix_input.number(), self.picker.book
+        if number is None or number == self.ledger.last(book):
+            return
+        self.ledger.start({book: number}, self.cashier)
+        self._load(f"Listo: en {book} sigue el {number + 1}.")
+
+
 class OpenCashDialog(StyledDialog):
     """Apertura del día: pide el fondo inicial (efectivo con que parte la caja)."""
 
-    def __init__(self, parent, suggested: float):
+    def __init__(self, parent, suggested: float, ledger: ReceiptLedger):
         super().__init__(parent)
-        self.setFixedWidth(460)
+        self.setFixedWidth(480)
         self.body.addWidget(section("Abrir caja"))
         now = datetime.now()
         title = QLabel(f"Caja de hoy, {DIAS[now.weekday()]} {now:%d/%m}")
@@ -919,10 +1427,17 @@ class OpenCashDialog(StyledDialog):
             s.setObjectName("muted")
             s.setStyleSheet("font-size:12px;")
             self.body.addWidget(s)
+        self.body.addSpacing(6)
+        self.numbers = add_book_numbers(self.body, ledger)
         self.add_buttons("Abrir caja", "Ahora no")
         self.amount.setFocus()
         self.amount.selectAll()
-        self.amount.textChanged.connect(lambda: self.ok_btn.setEnabled(self.amount.value() is not None))
+        self.amount.textChanged.connect(lambda: self._check())
+        self.numbers.changed.connect(self._check)
+        self._check()
+
+    def _check(self):
+        self.ok_btn.setEnabled(self.amount.value() is not None and self.numbers.complete())
 
     def value(self) -> float:
         return self.amount.value() or 0.0
@@ -1869,6 +2384,13 @@ class CajaWindow(QWidget):
         self.cashier = cashier
         self.audit = AuditLog(AUDIT_PATH)
         self.service = CajaService(rpc, self.audit, ORIGINS)
+        self.receipts = ReceiptLedger(RECEIPTS_PATH, BOOKS)
+        self.receipts.sheet_id = self._active_sheet()
+        self.sheet_client: SheetClient | None = None
+        self.sheet_busy = False                 # se está leyendo o escribiendo
+        self.sheet_due = False                  # falta releer los folios usados
+        self.numbers_view = None                # diálogo abierto que muestra números de recibo
+        self.sheet_error = ""
         self.pool = QThreadPool.globalInstance()
         self.session: dict | None = None        # sesión abierta donde se cobra
         self.live_session: dict | None = None   # sesión sin cerrar (abierta o a medio cerrar)
@@ -1961,6 +2483,12 @@ class CajaWindow(QWidget):
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         left.addWidget(self.status)
+        self.sheet_btn = QPushButton("")
+        self.sheet_btn.setObjectName("ghost")
+        self.sheet_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sheet_btn.setToolTip("Ventas anotadas en la planilla")
+        self.sheet_btn.clicked.connect(self._show_sheet_status)
+        left.addWidget(self.sheet_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         self.version_btn = QPushButton(f"Versión {__version__}")
         self.version_btn.setObjectName("version")
         self.version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1978,6 +2506,18 @@ class CajaWindow(QWidget):
         bottom = QHBoxLayout()
         bottom.addWidget(self.version_btn)
         bottom.addStretch()
+        self.receipts_btn = QPushButton("Recibos")
+        self.receipts_btn.setObjectName("ghost")
+        self.receipts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.receipts_btn.setToolTip("Marcar un recibo nulo o corregir el número del talonario (F9)")
+        self.receipts_btn.clicked.connect(self._show_receipts)
+        bottom.addWidget(self.receipts_btn)
+        self.settings_btn = QPushButton("Configuración")
+        self.settings_btn.setObjectName("ghost")
+        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_btn.setToolTip("Planilla de ventas diarias")
+        self.settings_btn.clicked.connect(self._show_settings)
+        bottom.addWidget(self.settings_btn)
         self.summary_btn = QPushButton("Resumen")
         self.summary_btn.setObjectName("headbtn")
         self.summary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2010,12 +2550,18 @@ class CajaWindow(QWidget):
 
         QShortcut(QKeySequence("F5"), self, activated=self.refresh_queue)
         QShortcut(QKeySequence("F8"), self, activated=self._show_summary)
+        QShortcut(QKeySequence("F9"), self, activated=self._show_receipts)
         QShortcut(QKeySequence("F7"), self, activated=self._record_expense)
         QShortcut(QKeySequence("F12"), self, activated=self.panel._emit_charge)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_queue)
         self.timer.start(REFRESH_SECONDS * 1000)
+
+        self.sheet_timer = QTimer(self)
+        self.sheet_timer.timeout.connect(self._refresh_folios)
+        self.sheet_timer.start(60_000)
+        self._refresh_folios()
 
         self.audit.write("login", cajero=cashier, cajero_uid=rpc.uid)
         self._load_session()
@@ -2025,6 +2571,7 @@ class CajaWindow(QWidget):
             return
         self._logging_out = True
         self.timer.stop()
+        self.sheet_timer.stop()
         forget_password(self.rpc.user)
         self.audit.write("logout", cajero=self.cashier, cajero_uid=self.rpc.uid)
         self.logged_out.emit()
@@ -2072,7 +2619,7 @@ class CajaWindow(QWidget):
                 elif not self.live_session:
                     QTimer.singleShot(300, self._open_cash)
                 else:
-                    QTimer.singleShot(300, self._check_opening_cash)
+                    QTimer.singleShot(300, self._check_start)
                     QTimer.singleShot(4000, self.check_updates)
 
         def failed(msg):
@@ -2118,7 +2665,9 @@ class CajaWindow(QWidget):
         self.close_btn.setEnabled(False)
 
         def got_summary(summary):
-            dialog = CloseCashDialog(self, session, summary, pending)
+            dialog = CloseCashDialog(self, session, summary, pending,
+                                     {b: self.receipts.pending(b) for b in self.receipts.books},
+                                     len(self.receipts.queued()) + len(self.receipts.to_review()))
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 self.busy = False
                 self.close_btn.setEnabled(True)
@@ -2158,6 +2707,169 @@ class CajaWindow(QWidget):
             self._load_session()
 
         self._run(self.service.closing_summary, got_summary, session["id"], on_fail=failed)
+
+    def _check_start(self):
+        """Con la caja ya abierta: confirmar los talonarios (una vez por sesión) y el fondo."""
+        session = self.session
+        if session and not self.busy and self.receipts.books and not self.receipts.started(session["id"]):
+            self.busy = True
+            try:
+                dialog = StartReceiptsDialog(self, self.receipts)
+                if self._exec_with_numbers(dialog, dialog.numbers) == QDialog.DialogCode.Accepted:
+                    self.receipts.start(dialog.numbers.values(), self.cashier, session["id"])
+            finally:
+                self.busy = False
+        self._check_opening_cash()
+
+    def _show_receipts(self):
+        if self.busy or not self.receipts.books:
+            return
+        order = self.panel.order or {}
+        book = order.get("origin") if order.get("origin") in self.receipts.books else ""
+        ReceiptsDialog(self, self.receipts, self.cashier, book).exec()
+        self._sync_sheet()   # los nulos también se anotan
+
+    def _show_settings(self):
+        if self.busy:
+            return
+        settings = QSettings("CajeroOdoo", "Caja")
+        current = settings.value("planilla_id", "", type=str)
+        dialog = SettingsDialog(self, current)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dialog.key_path != SHEET_KEY_PATH:
+            try:
+                SHEET_KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(dialog.key_path, SHEET_KEY_PATH)
+            except OSError as exc:
+                NoticeDialog(self, "No se pudo guardar la credencial", str(exc), "error").exec()
+                return
+        settings.setValue("planilla_id", dialog.sheet_id)
+        if dialog.sheet_id != current:
+            self.audit.write("config_planilla", cajero=self.cashier, planilla=dialog.sheet_id)
+        self.receipts.sheet_id = self._active_sheet()
+        self.sheet_client = None
+        self.sheet_error = ""
+        self.status.setText("✓ Configuración guardada")
+        self._refresh_folios()
+
+    # ── Planilla de ventas ───────────────────────────────────────────────
+
+    @staticmethod
+    def _active_sheet() -> str:
+        """Planilla donde anotar las ventas nuevas; "" si falta el código o la clave."""
+        sheet_id = QSettings("CajeroOdoo", "Caja").value("planilla_id", "", type=str)
+        return sheet_id if sheet_id and key_email(SHEET_KEY_PATH) else ""
+
+    def _sync_sheet(self):
+        """Anota la siguiente venta de la cola. El cobro ya está hecho: aquí nada lo afecta."""
+        self._update_sheet_btn()
+        queue = self.receipts.queued()
+        if self.sheet_busy:
+            return
+        if not queue:
+            return self._read_folios()
+        entry = queue[0]
+        client = self._client(entry["planilla_id"])
+        self.sheet_busy = True
+
+        def work():
+            try:
+                return DONE, client.write(entry)
+            except EntryError as exc:
+                return REVIEW, str(exc)
+            except SheetError as exc:
+                return "", str(exc)
+
+        def done(result):
+            self.sheet_busy = False
+            state, detail = result
+            if state:
+                self.sheet_error = ""
+                self.receipts.sheet_result(entry["id"], state, detail)
+                self._sync_sheet()          # sigue con la próxima
+            else:
+                failed(detail)
+
+        def failed(msg):
+            self.sheet_busy = False
+            if msg != self.sheet_error:
+                log.warning("Planilla: %s", msg)
+            self.sheet_error = msg          # queda en la cola; el reloj reintenta
+            self._update_sheet_btn()
+
+        self._run(work, done, on_fail=failed)
+
+    def _client(self, sheet_id: str) -> SheetClient:
+        if not self.sheet_client or self.sheet_client.sheet_id != sheet_id:
+            self.sheet_client = SheetClient(SHEET_KEY_PATH, sheet_id)
+        return self.sheet_client
+
+    def _refresh_folios(self):
+        """Relee los folios usados apenas se pueda (primero va lo que falta anotar)."""
+        self.sheet_due = True
+        self._sync_sheet()
+
+    def _read_folios(self):
+        """Suma los folios que alguien anotó a mano, para proponer bien el que sigue."""
+        sheet_id = self.receipts.sheet_id
+        if not self.sheet_due or not sheet_id:
+            return
+        self.sheet_due = False
+        self.sheet_busy = True
+        client = self._client(sheet_id)
+
+        def work():
+            try:
+                return client.used_folios(datetime.now().date())
+            except (SheetError, EntryError) as exc:   # sin planilla se sigue con el registro propio
+                log.info("No se pudieron leer los folios de la planilla: %s", exc)
+                return {}
+
+        def done(found):
+            self.sheet_busy = False
+            changed = False
+            for book in self.receipts.books:
+                try:
+                    changed |= self.receipts.add_from_sheet(book, found.get(side_column(book), []))
+                except EntryError:
+                    continue
+            if changed and self.numbers_view:
+                self.numbers_view.refresh_numbers()
+            self._sync_sheet()
+
+        def failed(msg):
+            self.sheet_busy = False
+
+        self._run(work, done, on_fail=failed)
+
+    def _exec_with_numbers(self, dialog: QDialog, view) -> int:
+        """Abre un diálogo con números de recibo y los actualiza si la planilla trae otros."""
+        self.numbers_view = view
+        self._refresh_folios()
+        try:
+            return dialog.exec()
+        finally:
+            self.numbers_view = None
+
+    def _update_sheet_btn(self):
+        queued, review = len(self.receipts.queued()), len(self.receipts.to_review())
+        color = MUTED
+        if review:
+            text, color = f"⚠  Planilla: {review} por anotar a mano", "#92400e"
+        elif queued and self.sheet_error:
+            text, color = f"⚠  Planilla: {queued} por anotar", "#92400e"
+        elif queued:
+            text = "Planilla: anotando…"
+        else:
+            text = "✓  Planilla al día"
+        self.sheet_btn.setText(text)
+        self.sheet_btn.setStyleSheet(f"color:{color};")
+        self.sheet_btn.setVisible(bool(self.receipts.sheet_id or queued or review))
+
+    def _show_sheet_status(self):
+        SheetStatusDialog(self, self.receipts, self.sheet_error).exec()
+        self._sync_sheet()
 
     def _check_opening_cash(self):
         """Si la sesión se abrió sin fondo inicial (p. ej. desde Odoo), pedirlo una vez."""
@@ -2264,16 +2976,18 @@ class CajaWindow(QWidget):
         self.busy = True
 
         def got_suggested(suggested):
-            dialog = OpenCashDialog(self, suggested)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog = OpenCashDialog(self, suggested, self.receipts)
+            if self._exec_with_numbers(dialog, dialog.numbers) != QDialog.DialogCode.Accepted:
                 self.busy = False
                 return
+            numbers = dialog.numbers.values()
             self.status.setText("Abriendo la caja en Odoo…")
-            self._run(self.service.open_session, opened, POS_CONFIG, dialog.value(), self.cashier,
+            self._run(self.service.open_session, lambda s: opened(s, numbers), POS_CONFIG, dialog.value(), self.cashier,
                       on_fail=failed)
 
-        def opened(session):
+        def opened(session, numbers):
             self.busy = False
+            self.receipts.start(numbers, self.cashier, session["id"])
             QSettings("CajeroOdoo", "Caja").setValue(f"fondo_ok/{session['id']}", True)
             self._load_session()
 
@@ -2434,18 +3148,28 @@ class CajaWindow(QWidget):
             self.panel.error.setText("; ".join(summary.errors) or "El pago no cubre el total.")
             return
         change = summary.change
-        if ConfirmChargeDialog(self, order, payments, to_invoice, change).exec() != QDialog.DialogCode.Accepted:
+        dialog = ConfirmChargeDialog(self, order, payments, to_invoice, change, self.receipts,
+                                     sheet=bool(self.receipts.sheet_id))
+        if self._exec_with_numbers(dialog, dialog) != QDialog.DialogCode.Accepted:
             return
+        book, number, to_sheet = dialog.book, dialog.receipt.number(), dialog.to_sheet.isChecked()
 
         self.busy = True
         self.panel.set_busy(True)
 
-        def done(_result):
+        def done(created):
+            keys = {m.id: key for key, m in self.panel.methods.items() if m}
+            self.receipts.record_sale(
+                book, number, self.cashier, to_sheet, pedido=order["name"], pos_order_id=created.get("id"),
+                total=order["amount_total"], documento="factura" if to_invoice else "boleta",
+                pagos=[{"medio": p.method_name, "clave": keys.get(p.method_id, ""), "monto": p.amount}
+                       for p in net_payments(order["amount_total"], payments)])
+            self._sync_sheet()
             self.busy = False
             self.panel.set_busy(False)
             self.panel.clear()
             self.products.clear()
-            msg = f"{order['name']} cobrado"
+            msg = f"{order['name']} cobrado" + (f"  ·  recibo {number}" if number else "")
             if change:
                 msg += f"  ·  entregar vuelto {money(change)}"
             self.last_charge = f"✓ {msg}  ({datetime.now():%H:%M})"
@@ -2462,7 +3186,7 @@ class CajaWindow(QWidget):
             self.refresh_queue()
 
         self._run(self.service.charge, done,
-                  order["id"], self.session, payments, to_invoice, self.cashier,
+                  order["id"], self.session, payments, to_invoice, self.cashier, number,
                   on_fail=failed)
 
 

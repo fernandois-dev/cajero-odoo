@@ -8,3 +8,6 @@ dist/
 *.spec
 .pytest_cache/
 !caja.spec
+# Claves de Google
+google_planilla.json
+credentials*.json

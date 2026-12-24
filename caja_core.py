@@ -669,10 +669,12 @@ class CajaService:
         payments: list[PaymentLine],
         to_invoice: bool,
         cashier_name: str,
+        receipt: int | None = None,
     ) -> dict:
         """
         Cobra un pedido. Vuelve a leerlo desde Odoo justo antes de cobrar
         para no usar datos viejos ni cobrar dos veces.
+        `receipt` es el número del recibo en papel: solo queda en la auditoría.
         Devuelve {'id', 'pos_reference'} del pedido POS creado.
         """
         orders = self.rpc.read("sale.order", [order_id], self.ORDER_FIELDS)
@@ -687,6 +689,7 @@ class CajaService:
             "total": order["amount_total"],
             "documento": "factura" if to_invoice else "boleta",
             "pagos": [asdict(p) for p in payments],
+            "recibo": receipt,
         }
 
         try:
