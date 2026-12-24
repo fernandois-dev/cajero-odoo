@@ -44,28 +44,43 @@ def test_next_day_proposes_last_sale(ledger):
     assert again.started(7) and not again.started(8)
 
 
-def test_warns_skipped_repeated_old_and_missing(ledger):
+def test_warns_far_repeated_old_and_missing(ledger):
     assert ledger.warning(FER, 101) == ""
-    assert ledger.warning(FER, 102) == "Se salta el recibo 101."
-    assert ledger.warning(FER, 104) == "Se saltan 3 recibos: del 101 al 103."
+    assert ledger.warning(FER, 111) == ""
+    assert "lejos" in ledger.warning(FER, 112)
     assert "anterior" in ledger.warning(FER, 90)
     assert "No ingresaste" in ledger.warning(FER, None)
     ledger.record_sale(FER, 101, "ana", pedido="S1")
     assert "ya está registrado: S1" in ledger.warning(FER, 101)
 
 
-def test_late_receipt_fills_the_gap_without_moving_the_sequence(ledger):
+def test_customers_pay_out_of_order(ledger):
+    ledger.start({FER: 4}, "ana")
+    for number, proposed, pending in [(6, 7, [5]), (5, 7, []), (8, 9, [7]), (7, 9, [])]:
+        assert ledger.warning(FER, number) == ""
+        ledger.record_sale(FER, number, "ana", pedido=f"S{number}")
+        assert ledger.next(FER) == proposed
+        assert ledger.pending(FER) == pending
+
+
+def test_pending_survives_the_next_opening(ledger):
     ledger.record_sale(FER, 103, "ana", pedido="S1")
-    assert ledger.skipped(FER) == [101, 102]
-    assert ledger.warning(FER, 101) == ""
-    ledger.record_sale(FER, 101, "ana", pedido="S2")
-    assert ledger.skipped(FER) == [102]
-    assert ledger.next(FER) == 104
+    again = reopen(ledger)
+    again.start({FER: 105}, "ana", session_id=8)
+    assert again.pending(FER) == [101, 102]
+    again.start({FER: 9000}, "ana", session_id=9)   # otro talonario
+    assert again.pending(FER) == []
+
+
+def test_void_clears_a_pending_receipt(ledger):
+    ledger.record_sale(FER, 102, "ana", pedido="S1")
+    ledger.void(FER, 101, "ana")
+    assert ledger.pending(FER) == [] and ledger.next(FER) == 103
 
 
 def test_new_pad_is_not_a_gap(ledger):
     ledger.record_sale(FER, 5000, "ana", pedido="S1")
-    assert ledger.skipped(FER) == []
+    assert ledger.pending(FER) == []
     assert ledger.next(FER) == 5001
 
 
@@ -86,7 +101,7 @@ def test_correction_can_go_back(ledger):
     ledger.record_sale(FER, 120, "ana", pedido="S1")
     ledger.start({FER: 101}, "ana")
     assert reopen(ledger).next(FER) == 102
-    assert ledger.skipped(FER) == []
+    assert ledger.pending(FER) == []
 
 
 def test_damaged_line_is_ignored(ledger):

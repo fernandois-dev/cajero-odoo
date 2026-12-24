@@ -5,8 +5,12 @@ Cada punto de venta tiene su talonario con su propio correlativo. La app no
 genera los números: los sigue. Al abrir la caja se confirma el último número
 usado, en cada cobro se propone el que toca y el cajero lo compara con el papel.
 
+Los clientes llegan a pagar en cualquier orden, así que un número adelantado es
+normal: los que quedan atrás pasan a "pendientes" hasta que se cobran o se anulan.
+La propuesta es siempre el siguiente al más alto ya usado.
+
 Todo queda en un archivo local (JSON por línea) que solo crece; el estado
-(último número, usados, saltados) se arma releyéndolo al iniciar.
+(último número, usados, pendientes) se arma releyéndolo al iniciar.
 """
 
 from __future__ import annotations
@@ -22,6 +26,10 @@ log = logging.getLogger(__name__)
 
 # Un salto mayor que esto se toma como cambio de talonario, no como recibos perdidos.
 MAX_GAP = 50
+# Hasta aquí es gente en la fila; más que esto puede ser un error de tipeo y se confirma.
+QUEUE_GAP = 10
+# Pendientes que se conservan al abrir otro día (los más viejos son de otro talonario).
+KEEP_PENDING = 200
 
 START = "inicio"     # el cajero indicó cuál es el último número usado
 SALE = "venta"       # recibo usado en un cobro
@@ -38,7 +46,7 @@ def parse_number(text) -> int | None:
 class BookState:
     last: int | None = None                             # último número usado
     used: dict[int, str] = field(default_factory=dict)  # número → en qué se usó
-    skipped: set[int] = field(default_factory=set)      # saltados desde la última apertura
+    pending: set[int] = field(default_factory=set)      # quedaron atrás sin cobrarse ni anularse
 
 
 class ReceiptLedger:
@@ -64,29 +72,29 @@ class ReceiptLedger:
         last = self.last(book)
         return None if last is None else last + 1
 
-    def skipped(self, book: str) -> list[int]:
-        return sorted(self._book(book).skipped)
+    def pending(self, book: str) -> list[int]:
+        """Recibos anteriores al último usado que aún no se cobran ni se anulan."""
+        return sorted(self._book(book).pending)
 
     def started(self, session_id: int) -> bool:
         """True si ya se confirmaron los números en esta sesión de caja."""
         return session_id in self._sessions
 
     def warning(self, book: str, number: int | None) -> str:
-        """Aviso para el cajero si el número no es el que toca; "" si está bien."""
+        """Aviso si el número parece un error (repetido, lejano o vacío); "" si está bien."""
         if number is None:
             return "No ingresaste el número de recibo."
         state = self._book(book)
         if number in state.used:
             return f"El recibo {number} ya está registrado: {state.used[number]}."
         expected = self.next(book)
-        if expected is None or number == expected or number in state.skipped:
+        if expected is None or number == expected or number in state.pending:
             return ""
         if number < expected:
             return f"El recibo {number} es anterior al que toca ({expected})."
-        gap = number - expected
-        if gap == 1:
-            return f"Se salta el recibo {expected}."
-        return f"Se saltan {gap} recibos: del {expected} al {number - 1}."
+        if number - expected <= QUEUE_GAP:
+            return ""
+        return f"El recibo {number} está lejos del que toca ({expected})."
 
     # ── Registro ─────────────────────────────────────────────────────────
 
@@ -131,7 +139,7 @@ class ReceiptLedger:
         number = record["folio"]
         if record["evento"] == START:
             state.last = number
-            state.skipped.clear()
+            state.pending = {n for n in state.pending if number - KEEP_PENDING < n < number}
             if record.get("sesion_id") is not None:
                 self._sessions.add(record["sesion_id"])
             return
@@ -140,11 +148,11 @@ class ReceiptLedger:
         day = str(record.get("ts", ""))[:10]
         what = "nulo" if record["evento"] == VOID else str(record.get("pedido") or "venta")
         state.used[number] = f"{what} del {day[8:10]}/{day[5:7]}"
-        state.skipped.discard(number)
-        # Un número anterior al que toca (recibo atrasado) no mueve el correlativo.
+        state.pending.discard(number)
+        # Un número anterior al más alto (cliente que pagó después) no mueve el correlativo.
         if state.last is None:
             state.last = number
         elif number > state.last:
             if number - state.last - 1 <= MAX_GAP:
-                state.skipped.update(n for n in range(state.last + 1, number) if n not in state.used)
+                state.pending.update(n for n in range(state.last + 1, number) if n not in state.used)
             state.last = number

@@ -43,9 +43,14 @@ cambiar de cajero.
 
 Recibos: cada punto de venta tiene su talonario en papel con su correlativo. Al
 abrir la caja se confirma el último número usado de cada uno (la app propone el
-último registrado) y en cada cobro se propone el que sigue. Si el número se
-salta, se repite o falta, la app avisa y pide confirmar. Queda en
+último registrado) y en cada cobro se propone el que sigue. Los clientes
+pueden pagar en cualquier orden: los números que quedan atrás pasan a pendientes,
+se eligen con un clic en el cobro y se listan al cerrar la caja. Solo pide confirmar
+si el número se repite, falta o está lejos del que toca. Queda en
 `caja_recibos.jsonl`, en el PC de la caja.
+
+Configuración (abajo a la izquierda): enlace o código de la planilla de ventas
+diarias. Por ahora solo se guarda; la app todavía no escribe en ella.
 
 Auditoría: cada cajero entra con su usuario de Odoo y el pedido POS queda a su
 nombre con el medio real; no deja cobrar dos veces; log local
@@ -136,6 +141,7 @@ actualizador.py Actualización desde GitHub Releases
 .github/       Workflow que publica los Releases
 caja_app.py    Interfaz PyQt6 (login, cola, panel de cobro)
 caja_core.py   Lógica sin interfaz: pagos/vuelto, payload POS, servicio Odoo, auditoría
+planilla.py    Identificación de la planilla de ventas diarias
 recibos.py     Correlativo de los talonarios de recibos
 odoo_rpc.py    Cliente JSON-RPC de Odoo
 tests/         Pruebas de la lógica con un Odoo falso
