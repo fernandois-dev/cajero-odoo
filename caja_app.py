@@ -1180,7 +1180,7 @@ class SettingsDialog(StyledDialog):
         self._heading("2. Credencial de Google (archivo .json)")
         self.key_state, self.key_btn = self._line("Subir credencial…")
         self.key_btn.clicked.connect(self._pick_key)
-        self._heading("3. La planilla debe estar compartida con esta cuenta, como Editor")
+        self._heading("3. Planilla compartida como Editor con")
         self.share_state, self.copy_btn = self._line("Copiar correo")
         self.copy_btn.clicked.connect(self._copy_email)
         self.test_state, self.test_btn = self._line("Probar conexión")
