@@ -1,0 +1,150 @@
+"""
+Correlativos de los talonarios de recibos (control interno en papel).
+
+Cada punto de venta tiene su talonario con su propio correlativo. La app no
+genera los números: los sigue. Al abrir la caja se confirma el último número
+usado, en cada cobro se propone el que toca y el cajero lo compara con el papel.
+
+Todo queda en un archivo local (JSON por línea) que solo crece; el estado
+(último número, usados, saltados) se arma releyéndolo al iniciar.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+# Un salto mayor que esto se toma como cambio de talonario, no como recibos perdidos.
+MAX_GAP = 50
+
+START = "inicio"     # el cajero indicó cuál es el último número usado
+SALE = "venta"       # recibo usado en un cobro
+VOID = "nulo"        # recibo anulado o inutilizado
+
+
+def parse_number(text) -> int | None:
+    """Número de recibo escrito por el cajero ("198.150" → 198150); None si no hay."""
+    digits = "".join(ch for ch in str(text or "") if ch.isdecimal())
+    return int(digits) if digits else None
+
+
+@dataclass
+class BookState:
+    last: int | None = None                             # último número usado
+    used: dict[int, str] = field(default_factory=dict)  # número → en qué se usó
+    skipped: set[int] = field(default_factory=set)      # saltados desde la última apertura
+
+
+class ReceiptLedger:
+    """Registro de recibos por talonario (uno por punto de venta)."""
+
+    def __init__(self, path: str | os.PathLike, books: list[str]):
+        self.path = Path(path)
+        self.books = list(books)
+        self._state: dict[str, BookState] = {}
+        self._sessions: set[int] = set()
+        self._load()
+
+    # ── Consultas ────────────────────────────────────────────────────────
+
+    def _book(self, book: str) -> BookState:
+        return self._state.setdefault(book, BookState())
+
+    def last(self, book: str) -> int | None:
+        return self._book(book).last
+
+    def next(self, book: str) -> int | None:
+        """Número que toca, o None si aún no se sabe por dónde va el talonario."""
+        last = self.last(book)
+        return None if last is None else last + 1
+
+    def skipped(self, book: str) -> list[int]:
+        return sorted(self._book(book).skipped)
+
+    def started(self, session_id: int) -> bool:
+        """True si ya se confirmaron los números en esta sesión de caja."""
+        return session_id in self._sessions
+
+    def warning(self, book: str, number: int | None) -> str:
+        """Aviso para el cajero si el número no es el que toca; "" si está bien."""
+        if number is None:
+            return "No ingresaste el número de recibo."
+        state = self._book(book)
+        if number in state.used:
+            return f"El recibo {number} ya está registrado: {state.used[number]}."
+        expected = self.next(book)
+        if expected is None or number == expected or number in state.skipped:
+            return ""
+        if number < expected:
+            return f"El recibo {number} es anterior al que toca ({expected})."
+        gap = number - expected
+        if gap == 1:
+            return f"Se salta el recibo {expected}."
+        return f"Se saltan {gap} recibos: del {expected} al {number - 1}."
+
+    # ── Registro ─────────────────────────────────────────────────────────
+
+    def start(self, numbers: dict[str, int], cashier: str, session_id: int | None = None) -> None:
+        """Fija el último número usado de cada talonario (al abrir la caja o al corregirlo)."""
+        for book, number in numbers.items():
+            self._write({"evento": START, "talonario": book, "folio": number,
+                         "cajero": cashier, "sesion_id": session_id})
+
+    def record_sale(self, book: str, number: int | None, cashier: str, **data) -> None:
+        self._write({"evento": SALE, "talonario": book, "folio": number, "cajero": cashier, **data})
+
+    def void(self, book: str, number: int, cashier: str) -> None:
+        if number in self._book(book).used:
+            raise ValueError(self.warning(book, number))
+        self._write({"evento": VOID, "talonario": book, "folio": number, "cajero": cashier})
+
+    def _write(self, record: dict) -> None:
+        record = {"ts": datetime.now().isoformat(timespec="seconds"), **record}
+        self._apply(record)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError as exc:   # el registro nunca debe impedir cobrar
+            log.error("No se pudo guardar el recibo: %s", exc)
+
+    # ── Estado ───────────────────────────────────────────────────────────
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        with self.path.open(encoding="utf-8") as fh:
+            for raw in fh:
+                try:
+                    self._apply(json.loads(raw))
+                except (ValueError, KeyError, TypeError):
+                    log.warning("Línea ilegible en %s", self.path)
+
+    def _apply(self, record: dict) -> None:
+        state = self._book(record["talonario"])
+        number = record["folio"]
+        if record["evento"] == START:
+            state.last = number
+            state.skipped.clear()
+            if record.get("sesion_id") is not None:
+                self._sessions.add(record["sesion_id"])
+            return
+        if number is None:
+            return
+        day = str(record.get("ts", ""))[:10]
+        what = "nulo" if record["evento"] == VOID else str(record.get("pedido") or "venta")
+        state.used[number] = f"{what} del {day[8:10]}/{day[5:7]}"
+        state.skipped.discard(number)
+        # Un número anterior al que toca (recibo atrasado) no mueve el correlativo.
+        if state.last is None:
+            state.last = number
+        elif number > state.last:
+            if number - state.last - 1 <= MAX_GAP:
+                state.skipped.update(n for n in range(state.last + 1, number) if n not in state.used)
+            state.last = number

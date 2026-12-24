@@ -41,6 +41,12 @@ Sesión: la primera vez se entra con usuario y contraseña de Odoo; con
 (no en archivos) y la app entra sola. "Cerrar sesión" olvida la contraseña para
 cambiar de cajero.
 
+Recibos: cada punto de venta tiene su talonario en papel con su correlativo. Al
+abrir la caja se confirma el último número usado de cada uno (la app propone el
+último registrado) y en cada cobro se propone el que sigue. Si el número se
+salta, se repite o falta, la app avisa y pide confirmar. Queda en
+`caja_recibos.jsonl`, en el PC de la caja.
+
 Auditoría: cada cajero entra con su usuario de Odoo y el pedido POS queda a su
 nombre con el medio real; no deja cobrar dos veces; log local
 `caja_auditoria.jsonl`. Funciona con Odoo 17, 18 y 19 (detecta la versión).
@@ -72,6 +78,7 @@ uv run python caja_app.py
 | F5 | Actualizar la cola |
 | F7 | Gasto menor |
 | F8 | Resumen del día |
+| F9 | Recibos: marcar uno nulo o corregir el número |
 
 ## Pruebas
 
@@ -129,6 +136,7 @@ actualizador.py Actualización desde GitHub Releases
 .github/       Workflow que publica los Releases
 caja_app.py    Interfaz PyQt6 (login, cola, panel de cobro)
 caja_core.py   Lógica sin interfaz: pagos/vuelto, payload POS, servicio Odoo, auditoría
+recibos.py     Correlativo de los talonarios de recibos
 odoo_rpc.py    Cliente JSON-RPC de Odoo
 tests/         Pruebas de la lógica con un Odoo falso
 ```
