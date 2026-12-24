@@ -78,6 +78,16 @@ def test_void_clears_a_pending_receipt(ledger):
     assert ledger.pending(FER) == [] and ledger.next(FER) == 103
 
 
+def test_receipt_from_the_other_pad_moves_only_its_own_sequence(ledger):
+    ledger.start({FER: 198214, FRE: 197330}, "ana")
+    assert FRE in ledger.warning(FER, 197331)
+    ledger.record_sale(FER, 197331, "ana", pedido="S1")
+    assert ledger.next(FER) == 198215 and ledger.next(FRE) == 197332
+    assert "ya está" in ledger.warning(FRE, 197331)
+    ledger.record_sale(FRE, 198215, "ana", pedido="S2")
+    assert ledger.next(FER) == 198216 and ledger.next(FRE) == 197332
+
+
 def test_new_pad_is_not_a_gap(ledger):
     ledger.record_sale(FER, 5000, "ana", pedido="S1")
     assert ledger.pending(FER) == []

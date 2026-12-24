@@ -92,13 +92,30 @@ class ReceiptLedger:
         """True si ya se confirmaron los números en esta sesión de caja."""
         return session_id in self._sessions
 
+    def owner(self, book: str, number: int) -> str:
+        """
+        Talonario al que pertenece el número. A veces una venta de Ferretería sale con un
+        recibo de Frenos (o al revés): ese número no debe mover el correlativo equivocado.
+        """
+        last = self.last(book)
+        if last is not None and abs(number - last) <= MAX_GAP:
+            return book
+        for other in self.books:
+            other_last = self.last(other)
+            if other != book and other_last is not None and abs(number - other_last) <= MAX_GAP:
+                return other
+        return book
+
     def warning(self, book: str, number: int | None) -> str:
         """Aviso si el número parece un error (repetido, lejano o vacío); "" si está bien."""
         if number is None:
             return "No ingresaste el número de recibo."
-        state = self._book(book)
+        owner = self.owner(book, number)
+        state = self._book(owner)
         if number in state.used:
             return f"El recibo {number} ya está registrado: {state.used[number]}."
+        if owner != book:
+            return f"El recibo {number} parece del talonario {owner}."
         expected = self.next(book)
         if expected is None or number == expected or number in state.pending:
             return ""
@@ -128,7 +145,7 @@ class ReceiptLedger:
                      "id": uuid.uuid4().hex, "planilla_id": self.sheet_id, **data})
 
     def void(self, book: str, number: int, cashier: str) -> None:
-        if number in self._book(book).used:
+        if number in self._book(self.owner(book, number)).used:
             raise ValueError(self.warning(book, number))
         self._write({"evento": VOID, "talonario": book, "folio": number, "cajero": cashier,
                      "id": uuid.uuid4().hex, "planilla_id": self.sheet_id})
@@ -179,6 +196,7 @@ class ReceiptLedger:
             return
         if number is None:
             return
+        state = self._book(self.owner(record["talonario"], number))
         day = str(record.get("ts", ""))[:10]
         what = "nulo" if record["evento"] == VOID else str(record.get("pedido") or "venta")
         state.used[number] = f"{what} del {day[8:10]}/{day[5:7]}"
