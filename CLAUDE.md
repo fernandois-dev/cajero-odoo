@@ -7,6 +7,7 @@ Diseño: pantalla única simple (cola de tarjetas + panel con Efectivo/Transfere
 
 - Cierre de caja: `post_closing_cash_details` → `update_closing_control_state_session` → `close_session_from_ui`; apertura: `pos.session.create` + `set_opening_control` (17: `set_cashbox_pos`). Una sesión abierta antes de hoy se considera pendiente de cierre.
 - Recibos en papel (control interno, un talonario y correlativo por punto de venta): `recibos.py`; la app propone el número, nunca bloquea el cobro por él.
+- Planilla de ventas (Google Sheets, en uso real): `planilla.py` con gspread y cuenta de servicio; se anota después del cobro, con cola en `caja_recibos.jsonl`, y nunca se pisa una fila con datos. Probar solo en una copia.
 - La lógica va en `caja_core.py` (sin Qt, probada con pytest); la UI en `caja_app.py`.
 - Nunca preseleccionar ni fijar un medio de pago, ni cobrar en lote: cada cobro lo hace un cajero con su usuario.
 - Interfaz y mensajes en español; nombres de código en inglés.

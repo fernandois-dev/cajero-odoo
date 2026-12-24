@@ -1,6 +1,6 @@
 import pytest
 
-from recibos import ReceiptLedger, parse_number
+from recibos import DONE, REVIEW, SOLVED, ReceiptLedger, parse_number
 
 FER, FRE = "Ferretería", "Frenos"
 
@@ -102,6 +102,26 @@ def test_correction_can_go_back(ledger):
     ledger.start({FER: 101}, "ana")
     assert reopen(ledger).next(FER) == 102
     assert ledger.pending(FER) == []
+
+
+def test_sheet_queue_survives_a_restart(ledger):
+    ledger.record_sale(FER, 101, "ana", pedido="S1")      # sin planilla configurada: no se encola
+    assert ledger.queued() == []
+    ledger.sheet_id = "hoja-1"
+    for number in (102, 103, 104):
+        ledger.record_sale(FER, number, "ana", pedido=f"S{number}")
+    ledger.void(FER, 105, "ana")
+    a, b, _, _ = [e["id"] for e in ledger.queued()]
+    ledger.sheet_result(a, DONE)
+    ledger.sheet_result(b, REVIEW, "ocupado")
+    again = reopen(ledger)
+    assert [e["folio"] for e in again.queued()] == [104, 105]
+    assert again.queued()[0]["planilla_id"] == "hoja-1"
+    [(entry, why)] = again.to_review()
+    assert entry["folio"] == 103 and why == "ocupado"
+    again.sheet_result(b, SOLVED)
+    assert reopen(again).to_review() == []
+    assert reopen(again).next(FER) == 106
 
 
 def test_damaged_line_is_ignored(ledger):

@@ -49,8 +49,14 @@ se eligen con un clic en el cobro y se listan al cerrar la caja. Solo pide confi
 si el número se repite, falta o está lejos del que toca. Queda en
 `caja_recibos.jsonl`, en el PC de la caja.
 
-Configuración (abajo a la izquierda): enlace o código de la planilla de ventas
-diarias. Por ahora solo se guarda; la app todavía no escribe en ella.
+Planilla de ventas diarias: cada cobro (y cada recibo nulo) se anota solo en la
+pestaña del día de la planilla de Google, en la fila de su folio. Si falta la
+pestaña, la crea desde "Plantilla". Primero se cobra en Odoo y después se anota,
+en segundo plano: sin internet la venta queda en cola y se reintenta. Nunca pisa
+una fila con otros datos; esas ventas quedan para anotar a mano (aviso abajo a la
+izquierda). Se conecta en **Configuración**: enlace de la planilla y clave `.json`
+de una cuenta de servicio de Google con la que se comparte la planilla como
+Editor. La clave queda en `%LOCALAPPDATA%\CajeroOdoo\google_planilla.json`.
 
 Auditoría: cada cajero entra con su usuario de Odoo y el pedido POS queda a su
 nombre con el medio real; no deja cobrar dos veces; log local
@@ -141,7 +147,7 @@ actualizador.py Actualización desde GitHub Releases
 .github/       Workflow que publica los Releases
 caja_app.py    Interfaz PyQt6 (login, cola, panel de cobro)
 caja_core.py   Lógica sin interfaz: pagos/vuelto, payload POS, servicio Odoo, auditoría
-planilla.py    Identificación de la planilla de ventas diarias
+planilla.py    Escritura en la planilla de ventas diarias (gspread)
 recibos.py     Correlativo de los talonarios de recibos
 odoo_rpc.py    Cliente JSON-RPC de Odoo
 tests/         Pruebas de la lógica con un Odoo falso

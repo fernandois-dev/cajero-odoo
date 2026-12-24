@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,12 @@ KEEP_PENDING = 200
 START = "inicio"     # el cajero indicó cuál es el último número usado
 SALE = "venta"       # recibo usado en un cobro
 VOID = "nulo"        # recibo anulado o inutilizado
+SHEET = "planilla"   # resultado de anotar una venta o un nulo en la planilla
+
+# Resultados de SHEET
+DONE = "ok"
+REVIEW = "revisar"   # no se pudo anotar sola: la revisa una persona
+SOLVED = "resuelto"  # una persona la revisó
 
 
 def parse_number(text) -> int | None:
@@ -57,6 +64,11 @@ class ReceiptLedger:
         self.books = list(books)
         self._state: dict[str, BookState] = {}
         self._sessions: set[int] = set()
+        # Planilla donde se anotan las ventas nuevas; "" = no anotar. Cada registro guarda la suya,
+        # así cambiar de planilla no manda ventas viejas a la nueva.
+        self.sheet_id = ""
+        self._queue: dict[str, dict] = {}                 # por anotar en la planilla
+        self._review: dict[str, tuple[dict, str]] = {}    # (registro, motivo)
         self._load()
 
     # ── Consultas ────────────────────────────────────────────────────────
@@ -96,6 +108,13 @@ class ReceiptLedger:
             return ""
         return f"El recibo {number} está lejos del que toca ({expected})."
 
+    def queued(self) -> list[dict]:
+        """Ventas y nulos que falta anotar en la planilla, en orden."""
+        return list(self._queue.values())
+
+    def to_review(self) -> list[tuple[dict, str]]:
+        return list(self._review.values())
+
     # ── Registro ─────────────────────────────────────────────────────────
 
     def start(self, numbers: dict[str, int], cashier: str, session_id: int | None = None) -> None:
@@ -105,12 +124,18 @@ class ReceiptLedger:
                          "cajero": cashier, "sesion_id": session_id})
 
     def record_sale(self, book: str, number: int | None, cashier: str, **data) -> None:
-        self._write({"evento": SALE, "talonario": book, "folio": number, "cajero": cashier, **data})
+        self._write({"evento": SALE, "talonario": book, "folio": number, "cajero": cashier,
+                     "id": uuid.uuid4().hex, "planilla_id": self.sheet_id, **data})
 
     def void(self, book: str, number: int, cashier: str) -> None:
         if number in self._book(book).used:
             raise ValueError(self.warning(book, number))
-        self._write({"evento": VOID, "talonario": book, "folio": number, "cajero": cashier})
+        self._write({"evento": VOID, "talonario": book, "folio": number, "cajero": cashier,
+                     "id": uuid.uuid4().hex, "planilla_id": self.sheet_id})
+
+    def sheet_result(self, entry_id: str, result: str, detail: str = "") -> None:
+        """Anota cómo terminó un registro en la planilla (DONE, REVIEW o SOLVED)."""
+        self._write({"evento": SHEET, "id": entry_id, "estado": result, "detalle": detail})
 
     def _write(self, record: dict) -> None:
         record = {"ts": datetime.now().isoformat(timespec="seconds"), **record}
@@ -135,6 +160,15 @@ class ReceiptLedger:
                     log.warning("Línea ilegible en %s", self.path)
 
     def _apply(self, record: dict) -> None:
+        if record["evento"] == SHEET:
+            entry = self._queue.pop(record["id"], None)
+            if record["estado"] == REVIEW and entry:
+                self._review[record["id"]] = (entry, record.get("detalle") or "")
+            elif record["estado"] == SOLVED:
+                self._review.pop(record["id"], None)
+            return
+        if record.get("planilla_id"):
+            self._queue[record["id"]] = record
         state = self._book(record["talonario"])
         number = record["folio"]
         if record["evento"] == START:
