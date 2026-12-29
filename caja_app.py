@@ -40,7 +40,7 @@ try:
     import keyring
 except ImportError:  # la app funciona igual, solo no recuerda la sesión
     keyring = None
-from PyQt6.QtCore import QLocale, QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QLocale, QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -450,11 +450,31 @@ class StyledDialog(QDialog):
         self.body.setContentsMargins(32, 28, 32, 28)
         self.body.setSpacing(10)
 
+    def event(self, event) -> bool:
+        handled = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:   # cambió un texto o apareció un aviso
+            self._fit()
+        return handled
+
+    def _fit(self):
+        """
+        Alto suficiente para todo el contenido: Qt no agranda la ventana cuando un texto
+        pasa a ocupar más líneas, y aplastaba los botones.
+        """
+        layout = self.layout()
+        if layout is None:
+            return
+        needed = self.sizeHint().height()
+        if layout.hasHeightForWidth():
+            needed = max(needed, layout.totalHeightForWidth(self.width()))
+        screen = self.screen().availableGeometry().height() if self.screen() else 2000
+        needed = min(needed, screen)
+        if needed != self.minimumHeight():
+            self.setMinimumHeight(needed)
+
     def exec(self) -> int:
         """Oscurece la ventana de atrás mientras el diálogo está abierto."""
-        # Que el contenido no quede apretado (Qt subestima los textos con salto de línea).
-        screen = self.screen().availableGeometry().height() if self.screen() else 2000
-        self.setMinimumHeight(min(self.sizeHint().height(), screen))
+        self._fit()
         overlay = None
         host = self.parentWidget().window() if self.parentWidget() else None
         if host:
@@ -753,7 +773,6 @@ class ConfirmChargeDialog(StyledDialog):
             self.warning.setText(f"⚠  {text} Corrígelo, o confirma si el papel dice eso.")
             self.warning.setVisible(True)
             self.ok_btn.setText("Cobrar igual")
-            self.setMinimumHeight(self.sizeHint().height())
             # Que un doble Enter no se salte el aviso.
             self.ok_btn.setEnabled(False)
             QTimer.singleShot(700, lambda: self.ok_btn.setEnabled(True))
