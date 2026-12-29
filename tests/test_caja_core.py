@@ -16,6 +16,7 @@ from caja_core import (
     build_pos_payload,
     display_lines,
     format_qty,
+    is_anonymous_partner,
     order_origin,
     origin_label,
     parse_origin_mapping,
@@ -181,6 +182,8 @@ class FakeRPC:
         self.vat = vat
         self.state = state
         self.created = []
+        self.create_kwargs = None
+        self.partner = SO["partner_id"]
 
     def search_read(self, model, domain, fields, **kw):
         if model == "pos.order.line":
@@ -199,7 +202,7 @@ class FakeRPC:
 
     def read(self, model, ids, fields):
         if model == "sale.order":
-            return [dict(SO, client_order_ref="CAJA-02", state=self.state)]
+            return [dict(SO, client_order_ref="CAJA-02", state=self.state, partner_id=self.partner)]
         if model == "res.partner":
             return [{"vat": self.vat}]
         raise AssertionError(model)
@@ -211,6 +214,7 @@ class FakeRPC:
         if method == "fields_get":
             return {self.tax_field: {"type": "many2many"}}
         self.created.append((method, args))
+        self.create_kwargs = kwargs
         if method == "sync_from_ui":
             return {"pos.order": [{"id": 99, "pos_reference": "Caja X"}]}
         assert method == "create_from_ui"
@@ -266,6 +270,34 @@ def test_invoice_requires_vat(audit):
     with pytest.raises(RuntimeError, match="RUT"):
         svc.charge(7, SESSION, [PaymentLine(amount=11900, **CASH)], True, "ana")
     assert rpc.created == []
+
+
+@pytest.mark.parametrize("name,vat,expected", [
+    ("Consumidor Final Anónimo", None, True),
+    ("CONSUMIDOR FINAL ANONIMO", "", True),
+    ("Cliente mostrador", "66666666-6", True),
+    ("Cliente mostrador", "66.666.666-6", True),
+    ("Ferretería Sur", "76.123.456-7", False),
+    ("", None, False),
+])
+def test_is_anonymous_partner(name, vat, expected):
+    assert is_anonymous_partner(name, vat) is expected
+
+
+@pytest.mark.parametrize("version", ["17.0", "19.0"])
+@pytest.mark.parametrize("name,vat,to_invoice,sends", [
+    ("Consumidor Final Anónimo", "66666666-6", True, False),
+    ("Consumidor Final Anónimo", "66666666-6", False, False),
+    ("Ferretería Sur", "76.123.456-7", True, True),
+])
+def test_anonymous_invoice_is_not_emailed(audit, version, name, vat, to_invoice, sends):
+    rpc = FakeRPC(version=version, vat=vat)
+    rpc.partner = [8, name]
+    svc = CajaService(rpc, audit, MAP)
+    svc.charge(7, SESSION, [PaymentLine(amount=11900, **CASH)], to_invoice, "ana")
+    payload = rpc.created[0][1][0][0]
+    assert payload["to_invoice"] is to_invoice      # el documento se emite igual
+    assert rpc.create_kwargs == ({} if sends else {"context": {"generate_pdf": False}})
 
 
 def test_cancelled_order_is_refused(audit):

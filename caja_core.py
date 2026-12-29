@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -209,6 +210,18 @@ def pos_api_for_version(server_version: str) -> str:
     m = re.search(r"(\d+)", server_version or "")
     major = int(m.group(1)) if m else 17
     return API_SYNC if major >= 18 else API_LEGACY
+
+
+# Cliente genérico de la localización chilena para ventas sin identificar.
+ANONYMOUS_VAT = "666666666"
+ANONYMOUS_NAME = "consumidor final anonimo"
+
+
+def is_anonymous_partner(name: str | None, vat: str | None = None) -> bool:
+    """True si el cliente es el "Consumidor Final Anónimo" de Odoo (por RUT o por nombre)."""
+    digits = "".join(c for c in (vat or "").upper() if c.isdigit() or c == "K")
+    plain = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    return digits == ANONYMOUS_VAT or ANONYMOUS_NAME in plain
 
 
 def net_payments(total: float, payments: list[PaymentLine]) -> list[PaymentLine]:
@@ -656,9 +669,9 @@ class CajaService:
             r["tax_ids"] = r.pop(tax, []) or []
         return rows
 
-    def partner_has_vat(self, partner_id: int) -> bool:
+    def partner_vat(self, partner_id: int) -> str:
         rows = self.rpc.read("res.partner", [partner_id], ["vat"])
-        return bool(rows and rows[0].get("vat"))
+        return (rows[0].get("vat") or "") if rows else ""
 
     # ── Cobro ────────────────────────────────────────────────────────────
 
@@ -697,8 +710,11 @@ class CajaService:
                 raise RuntimeError(f"El pedido está en estado '{order['state']}', no se puede cobrar.")
             if self._orders_with_pos_lines([order_id]):
                 raise AlreadyPaidError(f"{order['name']} ya fue cobrado en el POS.")
+            partner_id, partner_name = order.get("partner_id") or (False, "")
+            vat = ""
             if to_invoice:
-                if not order.get("partner_id") or not self.partner_has_vat(order["partner_id"][0]):
+                vat = self.partner_vat(partner_id) if partner_id else ""
+                if not vat:
                     raise RuntimeError(
                         "Para factura el cliente del pedido debe tener RUT. "
                         "Corrige el cliente en Odoo o emite boleta."
@@ -712,12 +728,19 @@ class CajaService:
             payload = build_pos_payload(
                 order, lines, session["id"], self.rpc.uid, payments, to_invoice, api=api,
             )
+            # Al facturar, Odoo genera el PDF y lo envía al correo del cliente. Con el
+            # cliente anónimo no hay a quién enviarlo: se omite ese paso (la factura se
+            # emite igual y el PDF se puede imprimir después desde Odoo).
+            kwargs = {}
+            if is_anonymous_partner(partner_name, vat):
+                kwargs = {"context": {"generate_pdf": False}}
             if api == API_SYNC:
-                result = self.rpc.execute("pos.order", "sync_from_ui", [[payload]])
+                result = self.rpc.execute("pos.order", "sync_from_ui", [[payload]], kwargs)
             else:
                 result = self.rpc.execute(
                     "pos.order", "create_from_ui",
                     [[{"data": payload, "to_invoice": bool(to_invoice)}]],
+                    kwargs,
                 )
             created = parse_pos_result(result, api)
             summary = summarize_payments(order["amount_total"], payments)
