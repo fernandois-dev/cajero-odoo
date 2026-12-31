@@ -77,6 +77,7 @@ from caja_core import (
     PaymentMethod,
     display_lines,
     parse_origin_mapping,
+    past_sale_date,
     session_local_start,
     session_needs_closing,
     summarize_payments,
@@ -686,6 +687,28 @@ class ConfirmChargeDialog(StyledDialog):
         self.pending_row.setContentsMargins(0, 0, 0, 0)
         self.pending_row.setSpacing(6)
         self.body.addWidget(self.pending_box)
+        # Pedido de un día anterior: puede haberse pagado ese día (no se cobró en Odoo) o pagarse
+        # recién hoy. Nunca viene marcado: lo decide el cajero.
+        self.sale_date = past_sale_date(order)
+        self.on_sale_date = QCheckBox("")
+        self.on_sale_date.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.on_sale_date.setStyleSheet("font-size:14px; font-weight:700;")
+        self.on_sale_date.setVisible(self.sale_date is not None)
+        self.past_note = QLabel("")
+        self.past_note.setWordWrap(True)
+        self.past_note.setStyleSheet("background:#fffbeb; color:#92400e; border-radius:10px; padding:10px 12px;"
+                                     "font-size:13px;")
+        self.past_note.setVisible(False)
+        if self.sale_date:
+            day = f"{DIAS[self.sale_date.weekday()]} {self.sale_date:%d/%m}"
+            self.on_sale_date.setText(f"Ya se pagó el {day}: cobrar con esa fecha")
+            note = (f"En Odoo quedará como venta del {day}, no de hoy, y no se anota en la planilla de hoy. "
+                    "El pago sí entra en la caja que está abierta ahora.")
+            if to_invoice:
+                note += f" La factura también saldrá con fecha {self.sale_date:%d/%m/%Y}."
+            self.past_note.setText(note)
+        self.body.addWidget(self.on_sale_date)
+        self.body.addWidget(self.past_note)
         self.to_sheet = QCheckBox("Anotar en la planilla")
         self.to_sheet.setChecked(True)
         self.to_sheet.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -704,12 +727,26 @@ class ConfirmChargeDialog(StyledDialog):
             self.receipt.setVisible(False)
         self._pay_text = f"Cobrar {money(order['amount_total'])}"
         self.add_buttons(self._pay_text, "Cancelar")
+        self.on_sale_date.toggled.connect(self._past_changed)
         self._set_book(self.book)
+
+    @property
+    def is_past(self) -> bool:
+        return self.sale_date is not None and self.on_sale_date.isChecked()
+
+    def _past_changed(self, past: bool):
+        self.past_note.setVisible(past)
+        self.to_sheet.setChecked(not past)
+        self.to_sheet.setEnabled(not past)
+        self._set_book(self.book)
+        self.adjustSize()
 
     def _set_book(self, book: str):
         self.book = book
         self.receipt_label.setText(f"Recibo {book}" if book else "Elige el talonario")
-        number = self.ledger.next(book) if book else None
+        # De una venta antigua no se propone el que toca hoy: se escribe el folio de ese día, si se sabe.
+        number = self.ledger.next(book) if book and not self.is_past else None
+        self.receipt.setPlaceholderText("folio de ese día" if self.is_past else "")
         self._proposed = number
         self.receipt.setText("" if number is None else str(number))
         self.receipt.setEnabled(bool(book))
@@ -721,7 +758,7 @@ class ConfirmChargeDialog(StyledDialog):
 
     def refresh_numbers(self):
         """Llegaron folios de la planilla: corrige la propuesta si el cajero no la ha cambiado."""
-        if not self.book:
+        if not self.book or self.is_past:
             return
         if self.ledger.next(self.book) != self._proposed and self.receipt.number() == self._proposed:
             self._set_book(self.book)
@@ -767,7 +804,7 @@ class ConfirmChargeDialog(StyledDialog):
         if not self.book:
             return
         key = (self.book, self.receipt.number())
-        text = self.ledger.warning(*key)
+        text = self.ledger.warning(*key, past=self.is_past)
         if text and self._warned != key:
             self._warned = key
             self.warning.setText(f"⚠  {text} Corrígelo, o confirma si el papel dice eso.")
@@ -3171,7 +3208,9 @@ class CajaWindow(QWidget):
                                      sheet=bool(self.receipts.sheet_id))
         if self._exec_with_numbers(dialog, dialog) != QDialog.DialogCode.Accepted:
             return
-        book, number, to_sheet = dialog.book, dialog.receipt.number(), dialog.to_sheet.isChecked()
+        book, number = dialog.book, dialog.receipt.number()
+        past = dialog.is_past
+        to_sheet = dialog.to_sheet.isChecked() and not past
 
         self.busy = True
         self.panel.set_busy(True)
@@ -3189,6 +3228,8 @@ class CajaWindow(QWidget):
             self.panel.clear()
             self.products.clear()
             msg = f"{order['name']} cobrado" + (f"  ·  recibo {number}" if number else "")
+            if past:
+                msg += f"  ·  con fecha {dialog.sale_date:%d/%m}"
             if change:
                 msg += f"  ·  entregar vuelto {money(change)}"
             self.last_charge = f"✓ {msg}  ({datetime.now():%H:%M})"
@@ -3205,7 +3246,7 @@ class CajaWindow(QWidget):
             self.refresh_queue()
 
         self._run(self.service.charge, done,
-                  order["id"], self.session, payments, to_invoice, self.cashier, number,
+                  order["id"], self.session, payments, to_invoice, self.cashier, number, past,
                   on_fail=failed)
 
 

@@ -26,6 +26,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 # Un salto mayor que esto se toma como cambio de talonario, no como recibos perdidos.
+IN_SHEET = "está anotado en la planilla"   # folio usado que alguien anotó a mano
 MAX_GAP = 50
 # Hasta aquí es gente en la fila; más que esto puede ser un error de tipeo y se confirma.
 QUEUE_GAP = 10
@@ -118,13 +119,17 @@ class ReceiptLedger:
                 return other
         return book
 
-    def warning(self, book: str, number: int | None) -> str:
-        """Aviso si el número parece un error (repetido, lejano o vacío); "" si está bien."""
+    def warning(self, book: str, number: int | None, past: bool = False) -> str:
+        """
+        Aviso si el número parece un error (repetido, lejano o vacío); "" si está bien.
+        `past`: venta de un día anterior; es normal que el folio sea antiguo, que ya esté
+        en la planilla o que no se sepa.
+        """
         if number is None:
-            return "No ingresaste el número de recibo."
+            return "" if past else "No ingresaste el número de recibo."
         owner = self.owner(book, number)
         state = self._book(owner)
-        if number in state.used:
+        if number in state.used and not (past and state.used[number] == IN_SHEET):
             return f"El recibo {number} ya está registrado: {state.used[number]}."
         if owner != book:
             return f"El recibo {number} parece del talonario {owner}."
@@ -132,6 +137,8 @@ class ReceiptLedger:
         if expected is None or number == expected or number in state.pending:
             return ""
         if number < expected:
+            if past:
+                return ""
             return f"El recibo {number} es anterior al que toca ({expected})."
         if number - expected <= QUEUE_GAP:
             return ""
@@ -227,7 +234,7 @@ class ReceiptLedger:
         state = self._book(self.owner(record["talonario"], number))
         day = str(record.get("ts", ""))[:10]
         if record["evento"] == MANUAL:
-            state.used[number] = "está anotado en la planilla"
+            state.used[number] = IN_SHEET
         else:
             what = "nulo" if record["evento"] == VOID else str(record.get("pedido") or "venta")
             state.used[number] = f"{what} del {day[8:10]}/{day[5:7]}"

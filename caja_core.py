@@ -388,6 +388,26 @@ def session_local_start(session: dict) -> datetime | None:
     return start.astimezone().replace(tzinfo=None)
 
 
+def order_created_utc(order: dict) -> datetime | None:
+    """Fecha y hora (UTC) en que el vendedor creó el pedido."""
+    raw = order.get("create_date")
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(str(raw)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def past_sale_date(order: dict, today=None) -> datetime | None:
+    """Fecha y hora local del pedido si es de un día anterior; None si es de hoy."""
+    created = order_created_utc(order)
+    if not created:
+        return None
+    local = created.astimezone().replace(tzinfo=None)
+    return local if local.date() < (today or datetime.now().date()) else None
+
+
 def session_needs_closing(session: dict | None, today=None) -> bool:
     """
     True si la sesión quedó pendiente de un día anterior (no se cerró al
@@ -683,11 +703,14 @@ class CajaService:
         to_invoice: bool,
         cashier_name: str,
         receipt: int | None = None,
+        on_sale_date: bool = False,
     ) -> dict:
         """
         Cobra un pedido. Vuelve a leerlo desde Odoo justo antes de cobrar
         para no usar datos viejos ni cobrar dos veces.
         `receipt` es el número del recibo en papel: solo queda en la auditoría.
+        `on_sale_date`: la venta se pagó el día en que se hizo el pedido y no se cobró en
+        Odoo ese día; el pedido POS y sus pagos quedan con la fecha del pedido.
         Devuelve {'id', 'pos_reference'} del pedido POS creado.
         """
         orders = self.rpc.read("sale.order", [order_id], self.ORDER_FIELDS)
@@ -704,8 +727,14 @@ class CajaService:
             "pagos": [asdict(p) for p in payments],
             "recibo": receipt,
         }
+        paid_at = None
+        if on_sale_date:
+            paid_at = order_created_utc(order)
+            base["fecha_venta"] = str(order.get("create_date") or "")
 
         try:
+            if on_sale_date and not paid_at:
+                raise RuntimeError("El pedido no tiene fecha de creación: no se puede cobrar con la fecha de la venta.")
             if order["state"] not in ("draft", "sent", "sale"):
                 raise RuntimeError(f"El pedido está en estado '{order['state']}', no se puede cobrar.")
             if self._orders_with_pos_lines([order_id]):
@@ -726,7 +755,7 @@ class CajaService:
 
             api = self.detect_version()
             payload = build_pos_payload(
-                order, lines, session["id"], self.rpc.uid, payments, to_invoice, api=api,
+                order, lines, session["id"], self.rpc.uid, payments, to_invoice, now=paid_at, api=api,
             )
             # Al facturar, Odoo genera el PDF y lo envía al correo del cliente. Con el
             # cliente anónimo no hay a quién enviarlo: se omite ese paso (la factura se
