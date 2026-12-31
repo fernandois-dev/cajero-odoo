@@ -176,3 +176,11 @@ def test_receipt_of_the_other_pad_in_the_sheet(ledger):
     ledger.start({FER: 198214, FRE: 197330}, "ana")
     ledger.add_from_sheet(FER, [198215, 197331])
     assert ledger.next(FER) == 198216 and ledger.next(FRE) == 197332
+
+
+def test_past_sale_accepts_old_or_missing_receipt(ledger):
+    assert ledger.warning(FER, None) and ledger.warning(FER, None, past=True) == ""
+    assert ledger.warning(FER, 50) and ledger.warning(FER, 50, past=True) == ""
+    ledger.record_sale(FER, 50, "ana", to_sheet=False, pedido="S9")
+    assert ledger.next(FER) == 101 and ledger.queued() == []      # no mueve el correlativo ni la planilla
+    assert "ya está" in ledger.warning(FER, 50, past=True)         # el mismo folio dos veces sí avisa

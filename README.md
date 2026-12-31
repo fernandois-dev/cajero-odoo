@@ -60,6 +60,13 @@ anterior): los anotados a mano cuentan como usados al proponer el que sigue. Se 
 de una cuenta de servicio de Google con la que se comparte la planilla como
 Editor. La clave queda en `%LOCALAPPDATA%\CajeroOdoo\google_planilla.json`.
 
+Ventas de días anteriores: si el pedido es de otro día, la confirmación del cobro
+ofrece **"Ya se pagó el … : cobrar con esa fecha"** (nunca viene marcado). El pedido
+POS y sus pagos quedan en Odoo con la fecha del pedido y no se anotan en la planilla
+de hoy; el folio es opcional. El pago entra igual en la caja abierta: para no mezclar
+el efectivo, cóbralas en una sesión aparte, abierta con fondo $0 después del cierre
+del día. El asiento contable lleva la fecha en que se cierra esa sesión.
+
 Auditoría: cada cajero entra con su usuario de Odoo y el pedido POS queda a su
 nombre con el medio real; no deja cobrar dos veces; log local
 `caja_auditoria.jsonl`. Funciona con Odoo 17, 18 y 19 (detecta la versión).

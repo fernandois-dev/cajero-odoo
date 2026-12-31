@@ -390,3 +390,47 @@ def test_cancel_refuses_already_cancelled(audit):
     with pytest.raises(RuntimeError, match="ya estaba anulado"):
         CajaService(rpc, audit, MAP).cancel(7, "ana")
     assert rpc.calls == []
+
+
+# ── Cobro con la fecha de la venta ───────────────────────────────────────
+
+def test_past_sale_date():
+    from datetime import date
+    from caja_core import past_sale_date
+    order = {"create_date": "2026-12-29 15:00:00"}
+    assert past_sale_date(order, today=date(2026, 12, 31)).date() == date(2026, 12, 29)
+    assert past_sale_date(order, today=date(2026, 12, 29)) is None
+    assert past_sale_date({"create_date": False}) is None
+    assert past_sale_date({"create_date": "basura"}) is None
+
+
+@pytest.mark.parametrize("version", ["19.0", "17.0+e"])
+def test_charge_on_sale_date(audit, version, monkeypatch):
+    rpc = FakeRPC(version=version)
+    monkeypatch.setitem(SO, "create_date", "2026-12-29 20:42:10")
+    svc = CajaService(rpc, audit, MAP)
+    svc.charge(7, SESSION, [PaymentLine(amount=11900, **CASH)], False, "ana", 198402, True)
+    payload = rpc.created[-1][1][0][0]
+    if version.startswith("17"):
+        payload = payload["data"]
+        assert payload["date_order"] == "2026-12-29T20:42:10.000Z"
+        assert payload["statement_ids"][0][2]["name"] == "2026-12-29 20:42:10"
+    else:
+        assert payload["date_order"] == "2026-12-29 20:42:10"
+        assert payload["payment_ids"][0][2]["payment_date"] == "2026-12-29 20:42:10"
+    assert '"fecha_venta": "2026-12-29 20:42:10"' in audit.path.read_text(encoding="utf-8")
+
+
+def test_charge_today_by_default_even_if_the_order_is_old(audit, monkeypatch):
+    rpc = FakeRPC(version="19.0")
+    monkeypatch.setitem(SO, "create_date", "2020-01-02 12:00:00")
+    CajaService(rpc, audit, MAP).charge(7, SESSION, [PaymentLine(amount=11900, **CASH)], False, "ana")
+    assert not rpc.created[-1][1][0][0]["date_order"].startswith("2020")
+
+
+def test_charge_on_sale_date_needs_a_date(audit, monkeypatch):
+    rpc = FakeRPC(version="19.0")
+    monkeypatch.setitem(SO, "create_date", False)
+    with pytest.raises(RuntimeError, match="fecha"):
+        CajaService(rpc, audit, MAP).charge(7, SESSION, [PaymentLine(amount=11900, **CASH)], False, "ana", None, True)
+    assert not rpc.created
